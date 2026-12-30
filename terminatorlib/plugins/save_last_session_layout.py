@@ -26,7 +26,8 @@ class SaveLastSessionLayout(plugin.Plugin):
 
     def __init__(self):
       dbg("SaveLastSessionLayout Init")
-      self._attached_terms = set()
+      self._attached_terms = {}
+      self._signal_handlers = {}
       self.connect_signals()
 
     #not used, but capability can be used to load automatically
@@ -57,9 +58,10 @@ class SaveLastSessionLayout(plugin.Plugin):
     def connect_signals(self):
         dbg("SaveLastSessionLayout connect_signals")
 
-        signal.signal(signal.SIGTERM, self.signal_handler)
-        signal.signal(signal.SIGCHLD, self.signal_handler)
-        signal.signal(signal.SIGHUP,  self.signal_handler)
+        for signum in (signal.SIGTERM, signal.SIGCHLD, signal.SIGHUP):
+            # Python cannot restore a handler installed directly by native code.
+            if signal.getsignal(signum) is not None:
+                self._signal_handlers[signum] = signal.signal(signum, self.signal_handler)
 
         for term in Terminator().terminals:
             self.attach_terminal(term)
@@ -72,8 +74,20 @@ class SaveLastSessionLayout(plugin.Plugin):
         # pre-close-term fires while this terminal is still in the layout.
         # close-term runs after it has been removed, so a last terminal
         # can no longer describe the layout.
-        terminal.connect('pre-close-term', self.close, None)
-        self._attached_terms.add(terminal)
+        self._attached_terms[terminal] = terminal.connect('pre-close-term', self.close, None)
+
+    def detach_terminal(self, terminal):
+        handler = self._attached_terms.pop(terminal, None)
+        if handler is not None and terminal.handler_is_connected(handler):
+            terminal.disconnect(handler)
+
+    def unload(self):
+        for signum, previous in self._signal_handlers.items():
+            if signal.getsignal(signum) == self.signal_handler:
+                signal.signal(signum, previous)
+        self._signal_handlers.clear()
+        for terminal in list(self._attached_terms):
+            self.detach_terminal(terminal)
 
     def close(self, term, event, arg1 = None):
         if (self.emit_close_count == 0):

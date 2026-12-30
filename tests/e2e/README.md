@@ -17,7 +17,8 @@ tree) neither collects nor imports anything here. Exception:
 
 Isolation: each scenario gets a fresh temp HOME with all `XDG_*` dirs inside
 it, no `DBUS_*` session bus, and `GSETTINGS_BACKEND=memory`, so the real `~`
-and dconf are never touched (the WM gets its own temp HOME too). Xvfb picks a
+and dconf are never touched (the WM gets its own temp HOME too). The app
+uses `LANGUAGE=C` and `LC_ALL=C.UTF-8` for the English replay marker. Xvfb picks a
 free display itself (`-displayfd`). Every spawned process carries
 `TERMINATOR_E2E_ROOT=<temp root>` in its environment; cleanup kills the
 terminator process group and then sweeps `/proc` for that mark, so shells
@@ -47,10 +48,10 @@ xfwm4, tmux and weston (Wayland smoke) optional. About 3 minutes for the full ru
 
 | scenario | what |
 |---|---|
-| 1-session-roundtrip | split H/V + tab + cd → debounced session.json → SIGTERM → relaunch restores layout/cwds; scrollback restored (markers survive a 2nd run); `cd` then SIGINT within the debounce is captured by the final save |
+| 1-session-roundtrip | A live session includes the split panes and unlocked tabs. SIGTERM drops the unlocked tabs. In the fresh window a split and a directory change survive SIGINT within the debounce interval. |
 | 2-multiwindow | 2 windows, close first then last (Ctrl+Shift+Q) within 10s → both restored |
-| 2b-multiwindow-exit | same, but windows close because their shell `exit`s — **xfail: known real bug** (shell-exit close bypasses the D5 10s multi-window buffer, session keeps only the last window); flips to XPASS when fixed |
-| 3-close-confirm | idle pane closes without prompt; `sleep 1000` → dialog; Esc keeps it; Close kills it and quits |
+| 2b-multiwindow-exit | The same two windows are restored when each shell exits on its own. |
+| 3-close-confirm | An idle pane closes immediately. With `sleep 1000` running, closing the pane opens a popover. Escape keeps the process alive. Accepting the window's modal confirmation kills it and quits. |
 | 4-overlay-maximise | Ctrl+Shift+Return dims the 12px margin; shrinking the window shrinks the pane; sibling exits while maximised → no lost terminals; Shift+Esc undims; closing a pane after that does not crash |
 | 5-autofont | tier estimated from `stty size` vs window px: 1 pane 1.0, stacked 1.0, 2x2 grid 0.8 |
 | 6-window-title | 3 panes emit OSC titles at 20Hz; WM title only ever shows the focused pane's |
@@ -61,7 +62,8 @@ xfwm4, tmux and weston (Wayland smoke) optional. About 3 minutes for the full ru
 | 14-hidpi-scale2 | GDK_SCALE=2: same device-px window gives ~half the scale-1 columns; session size in logical px; overlay maximise dims the 24-device-px margin and restores |
 | 15-hidpi-autofont | scenario 5 at GDK_SCALE=2 (1560x940 device px): tiers are decided in cells, so 1 pane / stacked 1.0, 2x2 grid 0.8 |
 | 16-wayland-smoke | needs `weston` (else SKIP): session seeded on X11 (split, cd, maximised pane, position) restored natively under `weston --backend=headless` + `GDK_BACKEND=wayland` (no DISPLAY) at output scale 1 and 2: shells/cwds/maximised pane back, the Wayland save drops the position but keeps size/maximised/layout, no stale WINDOWID in shells, clean SIGTERM |
-| 10-quit-relaunch | split+cd → Ctrl+Shift+Q → "Close multiple terminals?" → Close Terminals → relaunch restores split/cwds/scrollback |
+| 10-quit-relaunch | Ctrl+Shift+Q closes two idle shells without prompting. Relaunch restores the split, directories and scrollback. |
+| 10b-quit-always-ask | The same round trip with `ask_before_closing = always` requires explicit confirmation. |
 
 Harness notes: use `xwininfo` for geometry (xdotool getwindowgeometry is
 off by the WM frame); markers printed by panes are split (`TUI''SCREEN`) so
@@ -73,5 +75,5 @@ Guard-rail scenarios live in `scenarios_guards.py` (appended to the run by `run_
 | scenario | what |
 |---|---|
 | 11-missing-cwd | saved cwd deleted between runs → that pane restores in `~`, others keep their dirs, split kept, deleted dir not re-saved |
-| 12-crash-marker | stale `restoring` marker → restore skipped, `session.json` kept as `.crashed`, marker cleared, fresh session saved and restored next launch |
+| 12-crash-marker | A stale `restoring` marker flagged as a fallback breaks the crash loop. The old session is quarantined, the marker is cleared and the next launch restores the fresh session. |
 | 13-lock-held | another process holds `session.lock` → no restore, `session.json` byte-identical after edits + SIGTERM; owner restores once lock released |

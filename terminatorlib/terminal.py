@@ -177,6 +177,7 @@ class Terminal(Gtk.VBox):
     pid = None
     spawn_time = None
     child_exited = False
+    _closed = False
 
     matches = None
     regex_flags = None
@@ -306,7 +307,8 @@ class Terminal(Gtk.VBox):
         self._ensure_scale_popover()
 
         self.searchbar = Searchbar(self)
-        self.searchbar.connect('end-search', self.on_search_done)
+        self.cnxids.new(self.searchbar, 'end-search', self.on_search_done)
+        self.connect('hierarchy-changed', self.searchbar.sync_parent)
 
         # Focus border is stroked in _draw_focus_border, on top of the
         # pane, so an unfocused pane keeps no frame and focus changes
@@ -435,13 +437,21 @@ class Terminal(Gtk.VBox):
             return getattr(self, '_last_session_cwd', None)
 
     def close(self):
-        """Close ourselves"""
+        """Let the container remove us, then release the detached terminal."""
+        if self._closed:
+            return
+        # The parent snapshots the layout before removal and calls close()
+        # again after deregistration. Legacy zoom can change that parent.
+        if self.vte is not None and util.logical_parent(self) is not None:
+            self.emit('close-term')
+            return
         dbg('close: called')
         # UI review P2-2: no GLib source may fire on a closed terminal
         for attr in ('_cwd_probe_timer', '_auto_font_timer',
                      '_autofont_toast_timer', '_base_cell_probe_idle',
                      '_scroll_restore_idle', '_scroll_settle_timer',
-                     '_pty_grid_assert_idle'):
+                     '_pty_grid_assert_idle', 'pending_on_vte_size_allocate',
+                     '_bell_cleanup_timer'):
             sid = getattr(self, attr, None)
             if sid:
                 try:
@@ -471,22 +481,18 @@ class Terminal(Gtk.VBox):
             ScrollbackCache().on_terminal_close(self)
         except Exception as ex:
             dbg('scrollback close hook failed: %s' % ex)
-        self.cnxids.remove_widget(self.vte)
-        adj = getattr(self, '_vadjustment', None)
-        if adj is not None:
-            self.cnxids.remove_widget(adj)
-        window = self.get_toplevel()
+        self.cnxids.remove_all()
+        self._closed = True
+        plugin.PluginRegistry().detach_terminal(self)
         alt = getattr(self, 'altscreen', None)
         if alt is not None:
             alt.detach()
-        self.emit('close-term')
-        # Hand window-title ownership to the newly focused terminal.
-        title = getattr(window, 'title', None)
-        if title is not None and hasattr(title, 'terminal_removed'):
-            try:
-                title.terminal_removed(self)
-            except Exception as ex:
-                dbg('window title fallback on close failed: %s' % ex)
+        if self.searchbar is not None:
+            self.searchbar.destroy()
+        # The popover is anchored to the badge, not a child of the VBox.
+        if getattr(self, '_scale_popover', None) is not None:
+            self._scale_popover.destroy()
+            self._scale_popover = self._scale_popover_lock = None
         if isinstance(self.pid, int) and self.pid > 0:
             try:
                 dbg('close: killing %d' % self.pid)
@@ -521,8 +527,10 @@ class Terminal(Gtk.VBox):
             self._wait_for_shell_exit()
 
         if self.vte:
+            self.vte._terminator_term = None
             self.terminalbox.remove(self.vte)
             del(self.vte)
+        self.destroy()
 
     def _wait_for_shell_exit(self, timeout=0.5, poll_interval=0.02):
         """Wait briefly for the spawned shell to exit before we tear
@@ -845,22 +853,16 @@ class Terminal(Gtk.VBox):
 
     def create_popup_group_menu(self, widget, event = None):
         """Pop up a menu for the group widget"""
-        if event:
-            button = event.button
-            time = event.time
-        else:
-            button = 0
-            time = 0
-
         menu = self.populate_group_menu()
+        util.bind_popup_menu(self, 'group_menu', menu)
         menu.show_all()
-        menu.popup_at_widget(widget,Gdk.Gravity.SOUTH_WEST,Gdk.Gravity.NORTH_WEST,None)
+        menu.popup_at_widget(widget, Gdk.Gravity.SOUTH_WEST,
+                             Gdk.Gravity.NORTH_WEST, event)
         return(True)
 
     def populate_group_menu(self):
         """Fill out a group menu"""
         menu = Gtk.Menu()
-        self.group_menu = menu
         groupitems = []
 
         item = Gtk.MenuItem.new_with_mnemonic(_('N_ew group...'))
@@ -1433,7 +1435,8 @@ class Terminal(Gtk.VBox):
                 return True
             elif event.get_state() & Gdk.ModifierType.SHIFT_MASK == Gdk.ModifierType.SHIFT_MASK:
                 dbg('on_group_button_press: rename of terminals group')
-                self.targets_for_new_group = targets
+                # Siblings can exit while the group editor is open.
+                self.targets_for_new_group = {term.uuid for term in targets}
                 self.titlebar.create_group()
                 return True
             elif event.type == Gdk.EventType.BUTTON_PRESS:
@@ -1568,7 +1571,7 @@ class Terminal(Gtk.VBox):
             # try to pass it to vte widget first though
             if event.get_state() & Gdk.ModifierType.CONTROL_MASK == 0:
                 if event.get_state() & Gdk.ModifierType.SHIFT_MASK == 0:
-                    gtk_settings=Gtk.Settings().get_default()
+                    gtk_settings = Gtk.Settings.get_default()
                     primary_state = gtk_settings.get_property('gtk-enable-primary-paste')
                     gtk_settings.set_property('gtk-enable-primary-paste',  False)
                     if not Vte.Terminal.do_button_press_event(self.vte, event):
@@ -2615,8 +2618,8 @@ class Terminal(Gtk.VBox):
         self._schedule_scroll_column_settle()
         if self.pending_on_vte_size_allocate:
             return
-        self.pending_on_vte_size_allocate = True
-        GLib.idle_add(self.do_deferred_on_vte_size_allocate, widget, allocation)
+        self.pending_on_vte_size_allocate = GLib.idle_add(
+            self.do_deferred_on_vte_size_allocate, widget, allocation)
 
     def do_deferred_on_vte_size_allocate(self, widget, allocation):
         self.pending_on_vte_size_allocate = False
@@ -3969,12 +3972,17 @@ class Terminal(Gtk.VBox):
             widget._draw_data = None
 
             # Add timeout to clean up display
-            GLib.timeout_add(100, self.on_bell_cleanup, widget, alloc)
+            if getattr(self, '_bell_cleanup_timer', None):
+                GLib.source_remove(self._bell_cleanup_timer)
+            self._bell_cleanup_timer = GLib.timeout_add(
+                100, self.on_bell_cleanup, widget, alloc)
 
     def on_bell_cleanup(self, widget, alloc):
         """Queue a redraw to clear the visual flash overlay"""
+        self._bell_cleanup_timer = None
         widget.queue_draw_area(0, 0, alloc.width, alloc.height)
-        widget.get_window().process_updates(True)
+        if widget.get_window() is not None:
+            widget.get_window().process_updates(True)
         return False
 
     def _window_has_focus(self):

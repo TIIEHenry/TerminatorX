@@ -50,6 +50,17 @@ class Plugin(object):
         """
         return
 
+    def detach_terminal(self, terminal):
+        """Release a closing terminal's resources while its VTE is available.
+
+        A plugin may receive this more than once for the same terminal.
+        """
+        return
+
+    def detach_window(self, window):
+        """Release resources tied to a closing window."""
+        return
+
 class PluginRegistry(borg.Borg):
     """Definition of a class to store plugin instances"""
     available_plugins = None
@@ -87,8 +98,7 @@ class PluginRegistry(borg.Borg):
         first load is still picked up on the next call.
         """
         if self.done and not force:
-            # Config() reconnects GSettings on every construction. A new
-            # terminal only needs the already loaded enabled-plugin list.
+            # A new terminal only needs the already loaded enabled-plugin list.
             from .config import ConfigBase
             enabled = ConfigBase().get_item('enabled_plugins', default=[]) or []
             if all(name in self.instances for name in enabled):
@@ -129,8 +139,7 @@ class PluginRegistry(borg.Borg):
                                 #plugin objects, unload where plugins
                                 #can clean up and then re-init so there
                                 #is one plugin object
-                                self.instances[item].unload()
-                                self.instances.pop(item, None)
+                                self.disable(item)
                                 self.instances[item] = func()
                     except Exception as ex:
                         err('PluginRegistry::load_plugins: Importing plugin %s \
@@ -140,15 +149,24 @@ failed: %s' % (plugin, ex))
 
     def attach_terminal(self, terminal):
         """Tell loaded plugins about one newly created terminal."""
+        self._notify('attach_terminal', terminal)
+
+    def detach_terminal(self, terminal):
+        """Let loaded plugins release a closing terminal."""
+        self._notify('detach_terminal', terminal)
+
+    def detach_window(self, window):
+        """Let loaded plugins release a closing window."""
+        self._notify('detach_window', window)
+
+    def _notify(self, method, widget):
         for name, instance in list(self.instances.items()):
-            attach = getattr(instance, 'attach_terminal', None)
-            if not callable(attach):
-                continue
             try:
-                attach(terminal)
+                callback = getattr(instance, method, None)
+                if callable(callback):
+                    callback(widget)
             except Exception as ex:
-                err('PluginRegistry::attach_terminal: %s failed: %s' %
-                    (name, ex))
+                err('PluginRegistry::%s: %s failed: %s' % (method, name, ex))
 
     def get_plugin_instance(self, plugin):
         instance = self.instances.get(plugin, None)
@@ -195,8 +213,15 @@ for %s' % (len(self.instances), capability))
     def disable(self, plugin):
         """Disable a plugin"""
         dbg("Disabling %s" % plugin)
-        self.instances[plugin].unload()
-        del(self.instances[plugin])
+        instance = self.instances.get(plugin)
+        if instance is None:
+            return
+        try:
+            instance.unload()
+        except Exception as ex:
+            err('PluginRegistry::disable: %s failed: %s' % (plugin, ex))
+        finally:
+            self.instances.pop(plugin, None)
 
 # This is where we should define a base class for each type of plugin we
 # support

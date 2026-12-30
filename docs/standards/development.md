@@ -27,11 +27,7 @@ python3 terminator --help
 | 聚焦测试 | `tests/run_tests.sh tests/test_<topic>.py -q` |
 | 统一检查 | `python3 scripts/wiki/wiki.py verify --root .` |
 
-每轮开始先运行 `python3 scripts/wiki/wiki.py remind --root .`，再读 [知识入口](../INDEX.md)、对应模块入口和需求条目。启用一次提交检查：
-
-```bash
-git config core.hooksPath scripts/wiki/hooks
-```
+每轮开始先运行 `python3 scripts/wiki/wiki.py remind --root .`，再读 [知识入口](../INDEX.md)、对应模块入口和需求条目。
 
 只暂存本轮相关路径，保留其他工作区改动。源码或启动脚本改动要跑 `verify` 中的测试，用户可感知的行为写入 `CHANGELOG.md`，长期约定写在 `docs/` 对应入口，不只留在会话里。
 
@@ -45,17 +41,34 @@ python3 scripts/wiki/wiki.py verify --root .
 |---|---|
 | `terminatorlib/` 或启动脚本 `terminator` | `verify` 里的 `tests` 退出码为 0 |
 | 只改文档 | `verify` 里的 `check` 退出码为 0 |
+| 能力地图或随仓工具 | `verify check map-queries` 同时通过，确认实际查询仍能找到对应入口 |
 | 会话、浮层、字号、关闭确认的契约 | 上述测试，并对照架构里的对应小节 |
 
-`tests` 执行 `tests/run_tests.sh`。它使用仓库根的 `.venv-test`（带系统 site-packages，以便导入 PyGObject），需要本机的 Gtk 3、VTE 2.91 和 Xvfb。缺显示时脚本会自己起 Xvfb。收集测试前由根目录 `conftest.py` 请求 Gtk 3.0，测试文件不要提前导入 Gtk 4。
+`tests` 执行 `tests/run_tests.sh`。它使用仓库根的 `.venv-test`（带系统 site-packages，以便导入 PyGObject），需要本机的 Gtk 3、VTE 2.91 和 Xvfb。脚本默认启动独立的 Xvfb，只有显式设置 `TERMINATOR_TEST_DISPLAY` 时才复用指定显示。收集测试前由根目录 `conftest.py` 请求 Gtk 3.0，测试文件不要提前导入 Gtk 4。
 
 端到端套件不在这条 `verify` 里。它需要窗口管理器，并且默认不随单元测试收集。运行方式见 [tests/e2e/README.md](../../tests/e2e/README.md)。
 
-文档检查工具在 `scripts/wiki/`，随仓库一起提交。升级时整目录替换，再对照 `scripts/wiki/reference.md` 看配置字段有没有变。
+## 查询能力地图
+
+在仓库根目录按任务关键词查[已登记的能力](../../terminatorlib/README.md#能力地图)，也可以从改动文件反查受影响的行为。
+
+```bash
+python3 scripts/wiki/wiki.py map --root . --search 上次布局
+python3 scripts/wiki/wiki.py map --root . --file terminatorlib/session.py
+python3 scripts/wiki/wiki.py verify check map-queries --root .
+```
+
+例如同一个 `session.py` 中，启动时读取布局、保存时排除窗口、退出时保留锁定标签各有独立判断。打开命中的实现和测试，按需求确定本次要改哪一项。查不到时继续查模块表和源码。修改方法名、路径、适用条件或测试时同步维护对应条目。检查器能核对路径，函数名仍须读源码确认。
+
+[检索检查](../../scripts/check_capability_map.py)用实际任务关键词核对返回的文件和函数名，逐条查询关闭确认的验收编号，并检查反查 `container.py` 能同时找到关闭确认与自动分割。新增能力时选一个开发者会输入的词，记录应命中的入口。允许同时命中其他能力。该检查无需图形环境，产品行为由 `tests` 验证。
+
+## 维护文档工具
+
+随仓库分发的 ProjectWiki 工具、说明、技能和钩子在 `scripts/wiki/`。接入项目的文档检查范围不含这份工具包。升级前比对上次同步版本、本地改动和新版，保留项目定制，按[配置说明](../../scripts/wiki/reference.md)核对配置和门禁变化。能力地图在 `docs/wiki.json` 的 `capability_map.files` 登记，条目写法见[能力地图格式](../../scripts/wiki/formats.md#能力地图)。
 
 测试说明里的 `TX-` 编号表示该文件覆盖了对应验收条目。改行为时改测试并保留编号。没有对应测试的条目不要只在说明里补编号。
 
-文档结构用：
+检查文档结构和本地钩子时运行
 
 ```bash
 python3 scripts/wiki/wiki.py check --root .
@@ -68,7 +81,7 @@ python3 scripts/wiki/wiki.py doctor --root .
 git config core.hooksPath scripts/wiki/hooks
 ```
 
-钩子在提交时运行 `check --staged` 和 `remind --staged`。不要用 `--no-verify` 跳过。
+提交和自动合并前分别由 `pre-commit` 和 `pre-merge-commit` 运行 `check --staged`。提交消息由 `commit-msg` 运行 `remind --staged` 检查。不要用 `--no-verify` 跳过。
 
 已知失败要写明哪条测试、怎么复现、什么条件下可以删掉这条记录。暂时不处理的放进 `dev/inbox/` 或对应计划。
 

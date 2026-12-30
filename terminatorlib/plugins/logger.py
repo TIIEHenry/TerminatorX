@@ -5,10 +5,10 @@
 terminals """
 
 import os
-import sys
 from gi.repository import Gtk,Vte
 import terminatorlib.plugin as plugin
 from terminatorlib.translation import _
+from terminatorlib.util import err
 
 AVAILABLE = ['Logger']
 
@@ -23,6 +23,7 @@ class Logger(plugin.MenuItem):
 
     def __init__(self):
         plugin.MenuItem.__init__(self)
+        self._unloaded = False
         if not self.loggers:
             self.loggers = {}
 
@@ -64,50 +65,74 @@ class Logger(plugin.MenuItem):
             return
         self.write_content(terminal, last_saved_row, last_saved_col, row, col)
         
-    def start_logger(self, _widget, Terminal):
+    def start_logger(self, widget, terminal):
         """ Handle menu item callback by saving text to a file"""
+        vte_terminal = terminal.get_vte()
+        if self._unloaded or vte_terminal is None or vte_terminal in self.loggers:
+            return
         savedialog = Gtk.FileChooserDialog(title=_("Save Log File As"),
                                            action=self.dialog_action,
                                            buttons=self.dialog_buttons)
-        savedialog.set_transient_for(_widget.get_toplevel())
+        savedialog.set_transient_for(widget.get_toplevel())
         savedialog.set_do_overwrite_confirmation(True)
         savedialog.set_local_only(True)
         savedialog.show_all()
-        response = savedialog.run()
-        if response == Gtk.ResponseType.OK:
+        try:
+            if savedialog.run() != Gtk.ResponseType.OK:
+                return
+            # The dialog runs its own GTK loop, so the terminal can close first.
+            if (self._unloaded or terminal.get_vte() is not vte_terminal or
+                    vte_terminal in self.loggers):
+                return
+            logfile = os.path.join(savedialog.get_current_folder(), savedialog.get_filename())
+            col, row = vte_terminal.get_cursor_position()
+            fd = open(logfile, 'w+')
             try:
-                logfile = os.path.join(savedialog.get_current_folder(),
-                                       savedialog.get_filename())
-                fd = open(logfile, 'w+')
-                # Save log file path, 
-                # associated file descriptor, signal handler id
-                # and last saved col,row positions respectively.
-                vte_terminal = Terminal.get_vte()
-                (col, row) = vte_terminal.get_cursor_position()
-
-                self.loggers[vte_terminal] = {"filepath":logfile,
-                                              "handler_id":0, "fd":fd,
-                                              "col":col, "row":row}
-                # Add contents-changed callback
-                self.loggers[vte_terminal]["handler_id"] = vte_terminal.connect('contents-changed', self.save)
-            except:
-                e = sys.exc_info()[1]
-                error = Gtk.MessageDialog(None, Gtk.DialogFlags.MODAL, Gtk.MessageType.ERROR,
-                                          Gtk.ButtonsType.OK, e.strerror)
-                error.set_transient_for(savedialog)
+                handler_id = vte_terminal.connect('contents-changed', self.save)
+            except Exception:
+                fd.close()
+                raise
+            self.loggers[vte_terminal] = {
+                'filepath': logfile, 'handler_id': handler_id, 'fd': fd,
+                'col': col, 'row': row,
+            }
+        except Exception as ex:
+            error = Gtk.MessageDialog(None, Gtk.DialogFlags.MODAL, Gtk.MessageType.ERROR,
+                                      Gtk.ButtonsType.OK, str(ex))
+            error.set_transient_for(savedialog)
+            try:
                 error.run()
+            finally:
                 error.destroy()
-        savedialog.destroy()
+        finally:
+            savedialog.destroy()
 
     def stop_logger(self, _widget, terminal):
-        vte_terminal = terminal.get_vte()
-        last_saved_col = self.loggers[vte_terminal]["col"]
-        last_saved_row = self.loggers[vte_terminal]["row"]
-        (col, row) = vte_terminal.get_cursor_position()
-        if last_saved_col != col or last_saved_row != row:
-            # Save unwritten buffer to the file
-            self.write_content(vte_terminal, last_saved_row, last_saved_col, row, col)
-        fd = self.loggers[vte_terminal]["fd"]
-        fd.close()
-        vte_terminal.disconnect(self.loggers[vte_terminal]["handler_id"])
-        del(self.loggers[vte_terminal])
+        self._stop_logger(terminal.get_vte())
+
+    def detach_terminal(self, terminal):
+        self._stop_logger(terminal.get_vte())
+
+    def unload(self):
+        self._unloaded = True
+        for vte_terminal in list(self.loggers):
+            try:
+                self._stop_logger(vte_terminal)
+            except Exception as ex:
+                err('Logger::unload: %s' % ex)
+
+    def _stop_logger(self, vte_terminal):
+        entry = self.loggers.get(vte_terminal)
+        if entry is None:
+            return
+        try:
+            col, row = vte_terminal.get_cursor_position()
+            if (entry['col'], entry['row']) != (col, row):
+                self.write_content(vte_terminal, entry['row'], entry['col'], row, col)
+        finally:
+            self.loggers.pop(vte_terminal, None)
+            try:
+                if entry['handler_id']:
+                    vte_terminal.disconnect(entry['handler_id'])
+            finally:
+                entry['fd'].close()

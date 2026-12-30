@@ -27,6 +27,9 @@
       "entry": "terminatorlib/plugins/README.md"
     }
   ],
+  "capability_map": {
+    "files": ["terminatorlib/README.md"]
+  },
   "entrypoints": [
     "README.md",
     "AGENTS.md",
@@ -58,10 +61,19 @@
       "path": "terminatorlib/plugins/README.md",
       "role": "entry",
       "max_chars": 4000
-    }
+    },
+    {"path": "CHANGELOG.md", "role": "reference"},
+    {"path": "INSTALL.md", "role": "guide"},
+    {"path": "RELEASE.md", "role": "guide"},
+    {"path": "TRANSLATION.md", "role": "guide"},
+    {"path": "data/layout-files-examples/README.md", "role": "reference"},
+    {"path": "tests/e2e/README.md", "role": "guide"},
+    {"path": ".github/ISSUE_TEMPLATE/bug_report.md", "role": "reference"},
+    {"path": ".github/ISSUE_TEMPLATE/feature_request.md", "role": "reference"}
   ],
   "exclude": [
     ".git/**",
+    "scripts/wiki/**",
     "**/__pycache__/**",
     ".venv-test/**",
     ".pytest_cache/**",
@@ -131,7 +143,15 @@
         "summary_from": "start"
       },
       {
+        "name": "map-queries",
+        "kind": "check",
+        "run": ["python3", "scripts/check_capability_map.py"],
+        "summary_lines": 12,
+        "summary_from": "end"
+      },
+      {
         "name": "tests",
+        "kind": "test",
         "run": [
           "tests/run_tests.sh",
           "-q"

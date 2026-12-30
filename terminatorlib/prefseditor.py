@@ -366,8 +366,20 @@ class PrefsEditor:
             dbg('PrefsEditor fit to screen: %s' % ex)
 
     def on_destroy_event(self, _widget):
-        self.flush_debounced_save()
-        self.config.base.remove_config_with_suffix('_cur')
+        try:
+            self.flush_debounced_save()
+            self.config.base.remove_config_with_suffix('_cur')
+        finally:
+            self.calling_window.preventHide = False
+            # GTK can still invoke widget handlers while destroying the
+            # window. Release the objects that retain this editor afterwards.
+            GLib.idle_add(self._release_widget_references)
+
+    def _release_widget_references(self):
+        self.layouteditor.builder = None
+        self.builder = None
+        self.treemodelfilter = None
+        return GLib.SOURCE_REMOVE
 
     # UI review P2-10: spin buttons fire value-changed per step (dozens/s
     # while an arrow is held). The value goes into Config at once; the
@@ -416,14 +428,12 @@ class PrefsEditor:
 
     def on_closebutton_clicked(self, _button):
         """Close the window"""
-        self.config.base.remove_config_with_suffix('_cur')
         self.on_applybutton_clicked(_button)
         self.window.destroy()
-        self.calling_window.preventHide = False
-        del(self)
 
     def on_restoreconfigbutton_clicked(self, _button):
         """restore config to load time"""
+        self.flush_debounced_save()
         self.config.base.restore_config_with_suffix('_cur')
         self.on_closebutton_clicked(_button)
 

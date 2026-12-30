@@ -1,3 +1,4 @@
+# 验收：TX-01.4、TX-01.5、TX-02.1 至 TX-02.3、TX-03.1、TX-03.2、TX-05.1、TX-07.1。
 """E2E scenarios.  Each function gets a fresh harness.App and raises
 E2EFailure (or any exception) on failure.  Import-safe (see harness.py).
 
@@ -137,16 +138,21 @@ def s3_close_confirm(app):
     app.key(KEYS['close_term'], delay=0.2)
     wait_for(lambda: len(app.shells()) == 1, 5, what='idle pane closed')
     check(not app.dialogs(), 'prompt shown for idle shell pane')
-    # running process -> dialog
+    # A pane close is anchored inside the window. Check that the popover
+    # appears and disappears, then verify the shell and its child survive.
     app.type('sleep 1000', delay=0.2)
     wait_for(lambda: any(c.name() == 'sleep' for s in app.shells() for c in s.children()),
              5, what='sleep 1000 running')
-    app.key(KEYS['close_term'], delay=0.2)
-    dlg = wait_for(lambda: app.dialogs(), 6, what='confirm dialog (close_term)')[0]
-    app.screenshot('1-dialog')
-    app.activate(dlg)
+    x, y, w, h = app.geometry(win)
+    anchor = (x + w // 2, y + 50, x + w - 10, y + min(h - 10, 200))
+    before = app.screenshot('1-before')
+    app.key(KEYS['close_term'], delay=0.6)
+    shown = app.screenshot('1-popover')
+    check(not app.dialogs() and region_diff(before, shown, anchor) > 15,
+          'expected a confirmation popover inside the pane')
     app.key('Escape', delay=1.0)        # cancel
-    wait_for(lambda: not app.dialogs(), 5, what='dialog dismissed by Escape')
+    dismissed = app.screenshot('1-cancelled')
+    check(region_diff(before, dismissed, anchor) < 5, 'Escape left the popover open')
     check(app.alive() and len(app.shells()) == 1, 'cancel did not keep the pane')
     sleeps = [c for s in app.shells() for c in s.children() if c.name() == 'sleep']
     check(sleeps, 'sleep killed by cancel')
@@ -167,10 +173,11 @@ def s3_close_confirm(app):
 
 
 # ---------------------------------------------------------------- 4
-def _edge_band(app, win):
+def _edge_band(app, win, scale=1):
     x, y, w, h = app.geometry(win)
-    # left margin band (inside the 12px overlay margin), middle height
-    return (x + 3, y + h // 3, x + 9, y + 2 * h // 3)
+    # Sample the dimmed pane inside the 12 logical px margin, beyond the
+    # client-side window border. X11 screenshot coordinates use device px.
+    return (x + 6 * scale, y + h // 3, x + 10 * scale, y + 2 * h // 3)
 
 
 def s4_overlay_maximise(app):
@@ -294,7 +301,9 @@ def s6_window_title(app):
 # ---------------------------------------------------------------- 7
 def _sb_strip(app, win):
     x, y, w, h = app.geometry(win)
-    return (x + w - 14, y + h // 3, x + w - 3, y + 2 * h // 3)
+    # The terminal is scrolled to the end. With a transparent trough only
+    # the thumb at the bottom changes when the scrollbar is hidden.
+    return (x + w - 14, y + h - 50, x + w - 3, y + h - 8)
 
 
 def s7_altscreen(app):
@@ -425,7 +434,11 @@ def s9_sigkill_recovery(app):
     wait_for(lambda: len(app.shells()) == 3, 10, what='3 shells after crash fallback')
     wait_for(lambda: app.shell_cwds() == sorted(dirs.values()), 10,
              what='fallback cwds (got %s)' % app.shell_cwds())
-    types = [n['type'] for n in layout_nodes(app.session())]
+    # The original file was just quarantined. Wait for the first debounced
+    # save of the recovered layout before inspecting it.
+    recovered = wait_for(_session_has_dirs(app, dirs.values()), 10,
+                         what='saved fallback session with all three cwds')
+    types = [n['type'] for n in layout_nodes(recovered)]
     check('Notebook' in types and any(t in types for t in ('HPaned', 'VPaned')),
           'fallback layout lost tab/split: %s' % types)
     app.signal(signal.SIGTERM)
@@ -434,7 +447,7 @@ def s9_sigkill_recovery(app):
     check(isinstance(sess, dict) and isinstance(sess.get('layout'), dict),
           'no valid session after 3rd launch')
     app.notes.append('3rd launch restored %d terminal(s) from %s' % (
-        len(layout_nodes(app.session(), 'Terminal')),
+        len(layout_nodes(recovered, 'Terminal')),
         sorted(f for f in os.listdir(app.state_dir) if 'session' in f)))
 
 
@@ -500,10 +513,12 @@ def s9b_sigkill_scrollback(app):
 
 
 # ---------------------------------------------------------------- 10
-def s10_quit_relaunch(app):
+def s10_quit_relaunch(app, always_ask=False):
     """m30: normal quit via Ctrl+Shift+Q (single window, idle shells) then
     relaunch restores split + cwds + scrollback."""
     a, b = app.mkdir('q_A'), app.mkdir('q_B')
+    if always_ask:
+        app.write_config('[global_config]\n  ask_before_closing = always\n')
     app.launch()
     _cd(app, a, 'QUITA')
     app.key(KEYS['split_horiz'], delay=1.0)
@@ -511,11 +526,15 @@ def s10_quit_relaunch(app):
     app.wait_shells(2)
     wait_for(_session_has_dirs(app, [a, b]), 10, what='session with 2 cwds')
     app.key(KEYS['close_window'], delay=0.5)
-    # upstream "Close multiple terminals?" prompt -> click Close Terminals
-    dlg = wait_for(lambda: app.dialogs(), 6, what='close-window prompt')[0]
-    app.activate(dlg)
-    x, y, w, h = app.geometry(dlg)
-    app.click(x + w * 7 // 8, y + h - 18)   # 3/4 lands on Cancel here
+    if always_ask:
+        dlg = wait_for(lambda: app.dialogs(), 6, what='close-window prompt')[0]
+        app.activate(dlg)
+        app.screenshot('always-ask')
+        x, y, w, h = app.geometry(dlg)
+        # The idle-shell Gtk.Dialog packs both buttons at the right edge.
+        app.click(x + w * 7 // 8, y + h - 18)
+    else:
+        check(not app.dialogs(), 'unexpected prompt for idle shells')
     app.wait_exit()
     check(terminal_dirs(app.session()) == sorted([a, b]),
           'after quit dirs=%s' % terminal_dirs(app.session()))
@@ -546,4 +565,5 @@ SCENARIOS = [
     ('9-sigkill-recovery', s9_sigkill_recovery, {}),
     ('9b-sigkill-scrollback', s9b_sigkill_scrollback, {}),
     ('10-quit-relaunch', s10_quit_relaunch, {}),
+    ('10b-quit-always-ask', lambda app: s10_quit_relaunch(app, always_ask=True), {}),
 ]

@@ -10,7 +10,6 @@ License: GPLv2
 
 # import os
 from gi.repository import Gtk
-from gi.repository import Gdk
 from gi.repository import GLib
 import terminatorlib.plugin as plugin
 from terminatorlib.config import Config
@@ -26,6 +25,7 @@ try:
     from gi.repository import Handy
     AVAILABLE = ['AutoTheme']
 except (ImportError, ValueError):
+    AVAILABLE = []
     err('Auto Theme plugin unavailable as we cannot import libhandy')
 
 # Every plugin you want Terminator to load *must* be listed in 'AVAILABLE'
@@ -60,17 +60,29 @@ class AutoTheme(plugin.MenuItem):
     change_cb = None
 
     conn_handle = None
-    # One apply for the process. A forced reload builds a new instance;
-    # unload must not clear these or the idle is lost.
+    _theme_settings = None
+    _enabled = False
+    # A reload before the first apply schedules a fresh idle. After the
+    # settings have been applied, only the monitor needs to be reconnected.
     _applied_once = False
     _apply_source = None
 
     def __init__(self):
         plugin.MenuItem.__init__(self)
         self.__class__.load_config()
+        AutoTheme._enabled = True
         self.setup_theme_monitor()
         if not AutoTheme._applied_once and AutoTheme._apply_source is None:
             AutoTheme._apply_source = GLib.idle_add(AutoTheme._apply_saved_once)
+
+    def unload(self):
+        AutoTheme._enabled = False
+        AutoTheme.change_cb = None
+        if AutoTheme._apply_source is not None:
+            source = AutoTheme._apply_source
+            AutoTheme._apply_source = None
+            GLib.source_remove(source)
+        self.teardown_theme_monitor()
 
     @staticmethod
     def _apply_saved_once():
@@ -92,8 +104,12 @@ class AutoTheme(plugin.MenuItem):
 
     @staticmethod
     def setup_theme_monitor():
+        if not AutoTheme._enabled or AutoTheme.conn_handle is not None:
+            return
         print('++ setup_theme_monit')
         settings = Gtk.Settings.get_default()
+        if settings is None:
+            return
         # theme_name = settings.get_property('gtk-theme-name')
         # theme_variant = settings.get_property('gtk-application-prefer-dark-theme')
         # print('--theme_name:', theme_name, theme_variant)
@@ -114,15 +130,18 @@ class AutoTheme(plugin.MenuItem):
             if callable(AutoTheme.change_cb):
                 AutoTheme.change_cb(is_dark)
 
-        if not AutoTheme.conn_handle:
-            AutoTheme.conn_handle = Gtk.Settings.get_default().connect("notify::gtk-theme-name", _on_theme_name_changed)
+        AutoTheme.conn_handle = settings.connect('notify::gtk-theme-name', _on_theme_name_changed)
+        AutoTheme._theme_settings = settings
 
     @staticmethod
     def teardown_theme_monitor():
-        if AutoTheme.conn_handle:
+        settings = AutoTheme._theme_settings
+        handler = AutoTheme.conn_handle
+        AutoTheme._theme_settings = None
+        AutoTheme.conn_handle = None
+        if settings is not None and handler is not None and settings.handler_is_connected(handler):
             print('-- teardown_theme_monit')
-            Gtk.Settings.get_default().disconnect(AutoTheme.conn_handle)
-            AutoTheme.conn_handle = None
+            settings.disconnect(handler)
 
     @staticmethod
     def is_dark_theme():
@@ -184,6 +203,8 @@ class AutoTheme(plugin.MenuItem):
 
     @classmethod
     def do_menu_toggle(cls, _widget, terminal):
+        if not AutoTheme._enabled:
+            return
         terminator = plugin.Terminator()
         cls.list = terminator.config.list_profiles()
         print('profiles:', cls.list)
@@ -198,9 +219,11 @@ class AutoTheme(plugin.MenuItem):
         dialog._restore_mode = saved_mode
         dialog._restore_scheme = saved_scheme
 
-        response = dialog.run()
-        cls.finish_menu_dialog(dialog, response)
-        dialog.destroy()
+        try:
+            response = dialog.run()
+            cls.finish_menu_dialog(dialog, response)
+        finally:
+            dialog.destroy()
 
     @classmethod
     def finish_menu_dialog(cls, dialog, response):
@@ -218,6 +241,7 @@ class MySettingDialog(Gtk.Dialog):
         self.variant_sel = mgr.variant
         self.list = []
         self.mgr = mgr
+        self._css_registration = None
 
         box = self.get_content_area()
         self.box = box
@@ -362,6 +386,7 @@ class MySettingDialog(Gtk.Dialog):
 
         # Connect the response signal
         self.connect("response", self.on_dialog_response)
+        self.connect("destroy", self._on_destroy)
 
         # grid.set_row_spacing(15)
         self.add_css()
@@ -402,6 +427,8 @@ class MySettingDialog(Gtk.Dialog):
             self.variant_auto.set_active(True)
 
     def add_css(self):
+        if self._css_registration is not None:
+            return
         css = b"""
         #dark_label, #light_label {
             padding: 0px 15px;
@@ -419,9 +446,17 @@ class MySettingDialog(Gtk.Dialog):
         """
         css_provider = Gtk.CssProvider()
         css_provider.load_from_data(css)
-        context = Gtk.StyleContext()
-        screen = Gdk.Screen.get_default()
-        context.add_provider_for_screen(screen, css_provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        screen = self.get_screen()
+        Gtk.StyleContext.add_provider_for_screen(screen, css_provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        self._css_registration = (screen, css_provider)
+
+    def _on_destroy(self, _dialog):
+        registration = self._css_registration
+        self._css_registration = None
+        if registration is not None:
+            Gtk.StyleContext.remove_provider_for_screen(*registration)
+        if self.mgr.change_cb == self.change_cb:
+            self.mgr.change_cb = None
 
     def on_light_combo_change(self, widget):
         theme = widget.get_active_text()

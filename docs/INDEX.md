@@ -6,6 +6,9 @@
 | 判断默认值、恢复边界和布局遍历 | [产品原则](principles/product.md) |
 | 改会话、窗格、配置或关窗确认 | [架构与契约](design/architecture.md) |
 | 改某个源码文件之前 | [terminatorlib](../terminatorlib/README.md)、[插件](../terminatorlib/plugins/README.md) |
+| 按行为找可复用的函数、边界和回归测试 | [能力地图](../terminatorlib/README.md#能力地图)和[查询方法](standards/development.md#查询能力地图) |
+| 复现布局问题或验证窗口行为 | [JSON 布局示例](../data/layout-files-examples/README.md)、[端到端测试](../tests/e2e/README.md) |
+| 报告问题或提出改进 | [故障报告模板](../.github/ISSUE_TEMPLATE/bug_report.md)、[功能建议模板](../.github/ISSUE_TEMPLATE/feature_request.md) |
 | 准备修改、验证或交接 | [开发规范](standards/development.md) |
 | 普通启动没有恢复、标签丢了、字号变了、TUI 缩在左上角、视口跳到顶部、关窗没有询问 | [故障维护](guides/maintenance.md) |
 | 查为什么默认开启、为什么用逻辑父节点、为什么正常退出只留锁定标签 | [默认开启](decisions/defaults-on.md)、[逻辑父节点](decisions/logical-parent.md)、[锁定标签](decisions/locked-tabs.md) |

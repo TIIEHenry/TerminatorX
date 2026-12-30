@@ -5,6 +5,7 @@
 import copy
 import time
 import uuid
+from weakref import WeakSet
 import gi
 from gi.repository import GLib, GObject
 from gi.repository import Gtk, Gdk
@@ -25,6 +26,8 @@ from .version import APP_NAME
 from .container import Container
 from .factory import Factory
 from .terminator import Terminator
+
+Keybinder = None
 # m34: decided by the opened GdkDisplay (XWayland counts as X11; a
 # native Wayland window cannot grab global keys at all).
 if display_manager() == 'X11':
@@ -34,8 +37,27 @@ if display_manager() == 'X11':
         Keybinder.init()
         Keybinder.set_use_cooked_accelerators(False)
     except (ImportError, ValueError):
+        Keybinder = None
         err('Unable to load Keybinder module. This means the \
 hide_window shortcut will be unavailable')
+
+
+# Keybinder unbinds by accelerator. Share one native binding across all
+# windows using it, and keep window ownership with the application.
+_hide_key_windows = {}
+
+
+def _dispatch_hide_key(key):
+    for window in tuple(_hide_key_windows.get(key, ())):
+        if window._hide_key == key:
+            window.on_hide_window()
+
+
+def _window_child(widget):
+    """Move the left tab list together with its notebook, including on unzoom."""
+    shell = getattr(widget, '_tab_shell', None)
+    return shell if shell is not None and layout_root_widget(shell) is widget else widget
+
 
 def _group_name_is_tab(name, template):
     """True when name matches the translated 'Tab %d' shape."""
@@ -84,8 +106,8 @@ class Window(Container, Gtk.Window):
     isfullscreen = None
     ismaximised = None
     isDestroyed = False
-    hidebound = None
-    hidefunc = None
+    _hide_key = None
+    _iconify_on_hide = False
     losefocus_time = 0
     position = None
     ignore_startup_show = None
@@ -94,7 +116,7 @@ class Window(Container, Gtk.Window):
     last_maximised_term = None
     preventHide = None
     # m34: the window was iconified by on_hide_window/hide-on-lose-focus
-    # (no global hotkey -> hidefunc is iconify), so the next toggle must
+    # (global hotkey unavailable), so the next toggle must
     # bring it back instead of iconifying again.  Needed on Wayland, where
     # GDK never reports the ICONIFIED state.
     _iconified_by_hide = False
@@ -164,11 +186,6 @@ class Window(Container, Gtk.Window):
 
         self.apply_icon(icon_to_apply)
         self.pending_set_rough_geometry_hint = False
-        # m34: register_callbacks() above already chose hidefunc (iconify
-        # when the global hotkey can't be bound / on Wayland); upstream
-        # overwrote that with hide() here, so the fallback never applied.
-        if self.hidefunc is None:
-            self.hidefunc = self.hide
 
     def do_get_property(self, prop):
         """Handle gobject getting a property"""
@@ -205,30 +222,51 @@ class Window(Container, Gtk.Window):
             # Signal registered by module D; ignore until then
             pass
 
-        # Attempt to grab a global hotkey for hiding the window.
-        # If we fail, we'll never hide the window, iconifying instead.
-        if self.config['keybindings']['hide_window'] not in ('', None):
-            if self.can_set_position():
-                try:
-                    self.hidebound = Keybinder.bind(
-                        self.config['keybindings']['hide_window'],
-                        self.on_hide_window)
-                except (KeyError, NameError):
-                    pass
+        self._bind_hide_key()
 
-                if not self.hidebound:
-                    err('Unable to bind hide_window key, another instance/window has it.')
-                    self.hidefunc = self.iconify
-                else:
-                    self.hidefunc = self.hide
-            else:
-                # m34: no global hotkey on Wayland.  hide() would leave the
-                # window unreachable except via DBus (remotinator), so
-                # hide-on-lose-focus / the toggle iconify instead, like
-                # the X11 path when the key is taken.
-                dbg('hide_window: no global hotkey on %s; iconify instead '
-                    'of hide' % display_manager(self.get_display()))
-                self.hidefunc = self.iconify
+    @property
+    def hidebound(self):
+        return self._hide_key is not None
+
+    def _bind_hide_key(self):
+        key = self.config['keybindings']['hide_window']
+        if not key:
+            return
+        # With an unavailable shortcut, leave the window reachable from
+        # the taskbar. An explicitly disabled shortcut permits DBus toggles.
+        self._iconify_on_hide = True
+        if not self.can_set_position() or Keybinder is None:
+            return
+
+        keyval, modifiers = Gtk.accelerator_parse(key)
+        if not keyval:
+            err('Invalid hide_window shortcut %r' % key)
+            return
+        key = Gtk.accelerator_name(keyval, modifiers)
+        if key not in _hide_key_windows:
+            if not Keybinder.bind(key, _dispatch_hide_key):
+                err('Unable to bind hide_window shortcut %r' % key)
+                return
+            _hide_key_windows[key] = WeakSet()
+        _hide_key_windows[key].add(self)
+        self._hide_key = key
+        self._iconify_on_hide = False
+
+    def _unbind_hide_key(self):
+        key = self._hide_key
+        if key is None:
+            return
+        self._hide_key = None
+        windows = _hide_key_windows.get(key)
+        if windows is None:
+            return
+        windows.discard(self)
+        if not windows:
+            del _hide_key_windows[key]
+            try:
+                Keybinder.unbind(key)
+            except (AttributeError, KeyError, TypeError, RuntimeError, GLib.Error) as ex:
+                err('Unable to unbind hide_window shortcut %r: %s' % (key, ex))
 
     def can_set_position(self):
         """m34: True when window positions can be read and set (X11 /
@@ -293,10 +331,12 @@ class Window(Container, Gtk.Window):
         except (NameError, TypeError, AttributeError):
             return 0
 
-    def _run_hidefunc(self):
-        if self.hidefunc == self.iconify:
+    def _hide_or_iconify(self):
+        if self._iconify_on_hide:
             self._iconified_by_hide = True
-        self.hidefunc()
+            self.iconify()
+        else:
+            self.hide()
 
     def apply_config(self):
         """Apply various configuration options"""
@@ -398,7 +438,7 @@ class Window(Container, Gtk.Window):
         else:
             if self.config['hide_on_lose_focus'] and self.get_property('visible'):
                 self._remember_position()
-                self._run_hidefunc()
+                self._hide_or_iconify()
 
     def on_set_focus(self, _window, widget):
         """The focus widget inside this window changed. If it belongs to a
@@ -489,6 +529,7 @@ class Window(Container, Gtk.Window):
 
     def on_destroy_event(self, widget, data=None):
         """Handle window destruction"""
+        self._unbind_hide_key()
         if getattr(self, '_session_destroy_handled', False) or self.isDestroyed:
             return True
         self._session_destroy_handled = True
@@ -567,7 +608,7 @@ class Window(Container, Gtk.Window):
                 self.present()
             else:
                 self._remember_position()
-                self._run_hidefunc()
+                self._hide_or_iconify()
 
     # pylint: disable-msg=W0613
     def on_window_state_changed(self, window, event):
@@ -1148,6 +1189,7 @@ class Window(Container, Gtk.Window):
 
     def add(self, widget, metadata=None):
         """Add a widget to the window by way of Gtk.Window.add()"""
+        widget = _window_child(widget)
         maker = Factory()
         if getattr(self, '_overlay', None) is not None and self._overlay.is_active():
             # Layout mutations while maximised: operate on the layout root
@@ -1169,11 +1211,7 @@ class Window(Container, Gtk.Window):
 
     def remove(self, widget):
         """Remove our child widget by way of Gtk.Window.remove()"""
-        # The left tab list is a box beside the notebook. Removing the
-        # notebook removes that box; it is the widget actually in the window.
-        shell = getattr(widget, '_tab_shell', None)
-        if shell is not None and widget.get_parent() is shell:
-            widget = shell
+        widget = _window_child(widget)
         if getattr(self, '_overlay', None) is not None and self._overlay.is_active():
             overlay = self._overlay.data['overlay']
             main = self._overlay.main()
@@ -1212,7 +1250,9 @@ class Window(Container, Gtk.Window):
     def hoover(self):
         """Ensure we still have a reason to exist"""
         if not self.get_child():
-            self.emit('destroy')
+            # Emitting the signal alone leaves GTK's titlebar children and
+            # their bound callbacks alive after the last pane moves or exits.
+            self.destroy()
 
     def closeterm(self, widget):
         """Handle a terminal closing"""
@@ -1423,12 +1463,7 @@ class Window(Container, Gtk.Window):
 
         old_parent = self.zoom_data['old_parent']
         if maker.isinstance(old_parent, 'Notebook'):
-            self.zoom_data['notebook_tabnum'] = old_parent.page_num(widget)
-            tab_label = old_parent.get_tab_label(widget)
-            self.zoom_data['notebook_label'] = tab_label.get_label()
-            getter = getattr(tab_label, 'get_locked', None)
-            self.zoom_data['notebook_locked'] = (
-                bool(getter()) if callable(getter) else False)
+            self.zoom_data['notebook_metadata'] = old_parent.get_child_metadata(widget)
 
         self.remove(self.zoom_data['old_child'])
         old_parent.remove(widget)
@@ -1471,11 +1506,8 @@ class Window(Container, Gtk.Window):
         self.remove(widget)
         self.add(self.zoom_data['old_child'])
         if maker.isinstance(self.zoom_data['old_parent'], 'Notebook'):
-            self.zoom_data['old_parent'].newtab(widget=widget, metadata={
-                'tabnum': self.zoom_data['notebook_tabnum'],
-                'label':  self.zoom_data['notebook_label'],
-                'locked': self.zoom_data.get('notebook_locked', False),
-            })
+            self.zoom_data['old_parent'].newtab(
+                widget=widget, metadata=self.zoom_data['notebook_metadata'])
         else:
             self.zoom_data['old_parent'].add(widget)
         widget.grab_focus()
@@ -1507,10 +1539,7 @@ class Window(Container, Gtk.Window):
             pagenum = notebook.get_current_page()
             child = notebook.get_nth_page(pagenum)
 
-            metadata = {
-                'tabnum': pagenum,
-                'label': notebook.get_tab_label(child).get_label()
-            }
+            metadata = notebook.get_child_metadata(child)
         else:
             metadata = None
 

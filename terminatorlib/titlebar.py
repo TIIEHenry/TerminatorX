@@ -1170,6 +1170,7 @@ class Titlebar(Gtk.EventBox):
 
     def groupentry_cancel(self, widget, event):
         """Hide the group name entry"""
+        self.terminal.targets_for_new_group = None
         self.groupentry.set_text('')
         self.groupentry.hide()
         self.grouplabel.show()
@@ -1180,11 +1181,13 @@ class Titlebar(Gtk.EventBox):
         """Actually cause a group to be created"""
         groupname = self.groupentry.get_text() or None
         dbg('creating group: %s' % groupname)
+        targets = self.terminal.targets_for_new_group
         self.groupentry_cancel(None, None)
-        last_focused_term=self.terminator.last_focused_term
-        if self.terminal.targets_for_new_group:
-            [term.titlebar.emit('create-group', groupname) for term in self.terminal.targets_for_new_group]
-            self.terminal.targets_for_new_group = None
+        last_focused_term = self.terminator.last_focused_term or self.terminal
+        if targets:
+            for term in self.terminator.terminals:
+                if term.uuid in targets:
+                    term.titlebar.emit('create-group', groupname)
         else:
             self.emit('create-group', groupname)
         last_focused_term.grab_focus()

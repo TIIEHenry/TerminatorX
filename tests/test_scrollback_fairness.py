@@ -20,13 +20,14 @@ def cache(monkeypatch):
     c = sb.ScrollbackCache()
     monkeypatch.setattr(c, '_enabled', True, raising=False)
     monkeypatch.setattr(c, '_disabled_by_error', None, raising=False)
+    monkeypatch.setattr(c, '_queue', None)
     c._dirty = set()
     c._visit = {}
     c._tick = 0
     c._snap_at = {}
     flushed = []
     monkeypatch.setattr(c, '_flush_uuid',
-                        lambda t, u, sync=False: (flushed.append(u),
+                        lambda t, u, sync=False, pre_command=False: (flushed.append(u),
                                                   c._dirty.discard(u)))
     c.flushed = flushed
     return c

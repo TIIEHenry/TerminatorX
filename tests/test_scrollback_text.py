@@ -1,4 +1,4 @@
-# 验收：TX-03.3。
+# 验收：TX-03.3、TX-14.4。
 #!/usr/bin/env python
 # GPL v2 only
 """Unit tests for terminatorlib.scrollback_text (gi-free)."""
@@ -6,6 +6,7 @@
 from __future__ import print_function
 
 import os
+from pathlib import Path
 import stat
 import tempfile
 import unittest
@@ -199,6 +200,24 @@ class TestAtomicWrite(unittest.TestCase):
                 for d in dirs:
                     os.rmdir(os.path.join(root, d))
             os.rmdir(td)
+
+
+    def test_declined_publish_preserves_cache_and_removes_staging_file(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / 'cache.txt'
+            path.write_bytes(b'old')
+            checked = []
+
+            def decline(temp, dest):
+                self.assertEqual(Path(temp).read_bytes(), b'new')
+                self.assertEqual(Path(dest), path)
+                checked.append(Path(temp))
+                return False
+
+            self.assertFalse(atomic_write_txt(path, b'new', publish=decline))
+            self.assertEqual(path.read_bytes(), b'old')
+            self.assertEqual(len(checked), 1)
+            self.assertFalse(checked[0].exists())
 
 
 if __name__ == '__main__':

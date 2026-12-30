@@ -1,3 +1,4 @@
+# 验收：TX-01.1、TX-05.1、TX-06.1。
 """m34 E2E: HiDPI (GDK_SCALE=2 on Xvfb) and a headless Wayland smoke test
 (weston --backend=headless, GDK_BACKEND=wayland).  Import-safe.
 
@@ -75,7 +76,7 @@ def s14_hidpi_scale2(app):
     before = app.screenshot('s2-before')
     app.key(KEYS['maximise'], delay=1.5)
     dimmed = app.screenshot('s2-maximised')
-    band = _edge_band(app, win)
+    band = _edge_band(app, win, scale=2)
     m0, m1 = region_mean(before, band), region_mean(dimmed, band)
     check(m1 < m0 * 0.8, 'no dim at scale 2 (edge lum %.1f -> %.1f)' % (m0, m1))
     _, cm = _stty(app, 'max')

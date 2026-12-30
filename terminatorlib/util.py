@@ -30,7 +30,7 @@ import gi
 
 try:
     gi.require_version('Gtk','3.0')
-    from gi.repository import Gtk, Gdk
+    from gi.repository import Gtk, Gdk, GLib
 except ImportError:
     print('You need Gtk 3.0+ to run Remotinator.')
     sys.exit(1)
@@ -89,6 +89,42 @@ def gerr(message = None):
             Gtk.MessageType.ERROR, Gtk.ButtonsType.OK, message)
     dialog.run()
     dialog.destroy()
+
+def bind_popup_menu(owner, attribute, menu, widget=None):
+    """Keep a transient menu until selection finishes or its widget closes.
+
+    The controller (including any accelerator group) must outlive GTK's
+    activation dispatch. The menu itself is outside the widget's child tree.
+    """
+    previous = getattr(owner, attribute, None)
+    if previous is not None:
+        previous.destroy()
+    setattr(owner, attribute, menu)
+    if widget is None:
+        widget = owner
+    scheduled = False
+
+    def destroy():
+        if getattr(owner, attribute, None) is menu:
+            menu.destroy()
+        return GLib.SOURCE_REMOVE
+
+    def dismiss(_widget):
+        nonlocal scheduled
+        if not scheduled:
+            scheduled = True
+            GLib.idle_add(destroy)
+
+    def release(_menu):
+        if handler is not None and widget.handler_is_connected(handler):
+            widget.disconnect(handler)
+        if getattr(owner, attribute, None) is menu:
+            setattr(owner, attribute, None)
+
+    handler = widget.connect('destroy', dismiss) if isinstance(widget, Gtk.Widget) else None
+    menu.connect('destroy', release)
+    menu.connect('selection-done', dismiss)
+
 
 def has_ancestor(widget, wtype):
     """Walk up the family tree of widget to see if any ancestors are of type"""

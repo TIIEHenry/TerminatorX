@@ -81,6 +81,26 @@ See `--help` for an overview of the available options; e.g. `--prefix` to
 install to a custom base directory, and `--without-gettext` to avoid
 installing natural language support files.
 
+### Updating a local installation
+
+Build from a clean copy of the current sources to avoid packaging stale
+files from `build/`. To inspect the result before updating a shared prefix,
+add `--skip-build --root=<empty-staging-directory>` to the install step
+after building. Give the staged install a separate `--record` file. The
+record lists final paths without the staging directory, so keep the old
+record until the update succeeds. Back up the files being replaced.
+
+Check the installed copy from outside the checkout with `PYTHONPATH` unset.
+On Ubuntu with the default local prefix, the launcher is
+`/usr/local/bin/terminator` and the package is under
+`/usr/local/lib/python3.X/dist-packages/terminatorlib/`. A running process
+keeps its loaded modules and can handle new windows over D-Bus. Use
+`terminator -u` to start a separate process. For an isolated smoke test,
+use a private display, temporary home and XDG directories. `--no-restore`
+alone still allows session writes.
+
+### Uninstalling
+
 setup.py supports basic uninstallation provided `--record` was used for
 installation as above:
 

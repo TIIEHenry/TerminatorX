@@ -14,11 +14,11 @@
 
 会话保存窗口、标签、分屏、比例、工作目录、用户设置过的窗口标题，以及当时最大化的窗格。文件默认在 `$XDG_STATE_HOME/terminator/session.json`，未设置该变量时是 `~/.local/state/terminator/session.json`。
 
-- TX-01.1 当 `restore_last_session` 为真、本次是拿到会话锁的普通启动（没有 `-l`、`-e`、`-x`、`--working-directory`、`--configjson`），并且没有 `--no-restore`、也没有「下次启动不恢复」标记时，启动从 `session.json` 恢复上述布局。
-- TX-01.2 `--no-restore` 或 `restore_last_session` 为假时，这次启动不恢复。持有会话锁的进程之后仍可以写会话。
-- TX-01.3 用 `-e`、`-x`、非默认的 `-l` 或 `--configjson` 打开的窗口不进入被保存的布局。同一进程里后来开的普通窗口仍可以保存。单独的 `--working-directory` 这次不恢复上次会话，但该窗口仍写入会话。
+- TX-01.1 普通启动拿到会话锁且未指定 `-l`、`-e`、`-x`、`--working-directory` 或 `-j` / `--config-json`。此时若 `restore_last_session` 为真或指定了 `--restore`，并且没有 `--no-restore` 或「下次启动不恢复」标记，启动从 `session.json` 恢复上述布局。
+- TX-01.2 关闭自动恢复后，`--restore` 可以为本次普通启动开启恢复。`--no-restore` 和「下次启动不恢复」标记各自优先于 `--restore`。跳过恢复后，持有会话锁的进程仍可以写会话。
+- TX-01.3 用 `-e`、`-x`、非默认的 `-l` 或 `-j` / `--config-json` 打开的窗口不进入被保存的布局。同一进程里后来开的普通窗口仍可以保存。单独的 `--working-directory` 这次不恢复上次会话，但该窗口仍写入会话。
 - TX-01.4 正常退出写入的会话只保留锁定的标签。没有标签列表的窗口仍保留。这次若什么都没留下，下次普通启动开一个新窗口，不回退到 `[layouts][default]`。
-- TX-01.5 进程被杀死或崩溃时，不把磁盘上的完整布局收成「只剩锁定标签」。崩溃标记存在时，恢复改读 `.prev` 或 `.prev2`。
+- TX-01.5 进程被杀死或崩溃时，不把磁盘上的完整布局收成「只剩锁定标签」。恢复中崩溃时，隔离出错的会话文件，优先使用可用的备份。没有可用备份时，从隔离文件恢复布局和目录，跳过回滚内容。回退恢复再次崩溃时开空窗口。
 
 证据：[启动判断](../../tests/test_session.py)、[布局往返](../../tests/test_m21_session_roundtrip.py)、[排除窗口](../../tests/test_m21_persist_fixes.py)、[锁定标签](../../tests/test_tab_lock.py)、[崩溃回退](../../tests/test_m31_crash_fallback_restore.py)。
 
@@ -140,6 +140,18 @@
 - TX-13.4 顶栏、菜单和快捷键的自动分割都按焦点窗格当前的字符尺寸估算。对半分后预计不足 30 列或 8 行时，保留原布局，在窗格内短暂提示。明确指定方向的分割和载入已有布局不受此限制。
 
 证据：[顶栏自动分割](../../tests/test_window_title.py)、[分割前检查窗格大小](../../tests/test_balance_split.py)。
+
+### TX-14 反复开关后释放资源
+
+状态：已验证。
+
+- TX-14.1 关闭窗格或 shell 自行退出后，释放该窗格、查找对话框和字号浮层。移除标签或折叠标签列表后释放废弃的控件。关闭分屏、旋转和还原缩放时保留原标签的锁定状态和自定义标题。跨窗口移动后，查找对话框随窗格迁移，原窗口变空时释放。共用隐藏热键的窗口只在最后一个关闭时释放热键。
+- TX-14.2 菜单激活、取消或所属控件关闭后释放菜单。关闭首选项时完成待保存的修改，选择恢复配置时保留恢复结果，然后释放编辑器。
+- TX-14.3 反复保存布局、修改首选项或开关窗格后，一次主题或系统字体变化只触发一次全局重配，一次标签重排只触发一次对应的保存请求。
+- TX-14.4 回滚缓存按窗格合并等待写入的快照。积压时保留重试机会。删除完成后释放对应的 UUID 记录，过期任务不能覆盖后来写入的内容。
+- TX-14.5 关闭窗格或窗口时，内置插件释放对应的监听、计时器和日志文件。禁用插件时停止它的后台任务。
+
+证据：[窗格与系统设置](../../tests/test_terminal_lifecycle.py)、[标签](../../tests/test_notebook_lifecycle.py)、[窗口热键](../../tests/test_window_lifecycle.py)、[菜单和首选项](../../tests/test_menu_prefs_lifecycle.py)、[缓存写入顺序](../../tests/test_scrollback_ordering.py)、[插件](../../tests/test_plugin_lifecycle.py)。
 
 ## 当前边界
 

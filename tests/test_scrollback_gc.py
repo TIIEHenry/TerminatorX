@@ -85,7 +85,7 @@ def test_does_not_bump_seq(cache):
     """A write queued after the gc item must still land."""
     a = str(uuidlib.uuid4())
     _mk(cache, a, 2 * MB, 100)
-    s = cache._bump(a)
+    s = cache._seq[a] = object()
     cache._queue = queue.Queue()
     for it in [('gc', frozenset({a})), ('write', a, b'NEW', 'h', s), ('stop',)]:
         cache._queue.put(it)
@@ -100,7 +100,7 @@ def test_worker_write_counts_bytes_and_throttle(cache):
     assert cache._maybe_queue_gc(set(), now=1000) is False  # nothing written
     cache._bytes_since_gc = 10
     assert cache._maybe_queue_gc({'x'}, now=1000) is True
-    assert cache._queue.get_nowait() == ('gc', frozenset({'x'}))
+    assert cache._queue.get_nowait() == ('gc', frozenset({'x'}), cache._epoch)
     cache._bytes_since_gc = 10
     assert cache._maybe_queue_gc(set(), now=1010) is False  # throttled
     assert cache._maybe_queue_gc(set(), now=1000 + cache.GC_MIN_INTERVAL_S) is True
@@ -108,7 +108,7 @@ def test_worker_write_counts_bytes_and_throttle(cache):
 
 def test_worker_write_increments_counter(cache):
     u = str(uuidlib.uuid4())
-    s = cache._bump(u)
+    s = cache._seq[u] = object()
     cache._bytes_since_gc = 0
     cache._queue = queue.Queue()
     for it in [('write', u, b'12345', 'h', s), ('stop',)]:
@@ -117,12 +117,11 @@ def test_worker_write_increments_counter(cache):
     assert cache._bytes_since_gc == 5
 
 
-def test_counter_reset_and_increment_use_io_lock(cache):
-    import threading
+def test_counter_reset_and_increment_use_intent_lock(cache):
     cache._started = True
     cache._queue = queue.Queue()
     cache._bytes_since_gc = 5
-    real = cache._io_lock
+    real = cache._intent_lock
     seen = []
 
     class L(object):
@@ -130,9 +129,9 @@ def test_counter_reset_and_increment_use_io_lock(cache):
             seen.append(1); return real.__enter__()
         def __exit__(self, *a):
             return real.__exit__(*a)
-    cache._io_lock = L()
+    cache._intent_lock = L()
     try:
         assert cache._maybe_queue_gc(set(), now=5000) is True
     finally:
-        cache._io_lock = real
+        cache._intent_lock = real
     assert seen and cache._bytes_since_gc == 0

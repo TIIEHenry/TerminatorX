@@ -22,54 +22,51 @@ Thanks to @xll4dux on Github for the code and his permission to use it
 import terminatorlib.plugin as plugin
 from terminatorlib.terminator import Terminator
 import gi
-gi.require_version('Notify', '0.7')
-from gi.repository import GObject, GLib, Notify, Vte
+from gi.repository import GObject, Vte
+
+try:
+    gi.require_version('Notify', '0.7')
+    from gi.repository import Notify
+except (ImportError, ValueError):
+    Notify = None
+
 VERSION = '0.1.0'
 
 ### Test for proper signal
-if GObject.signal_lookup('notification-received', Vte.Terminal):
+if Notify is not None and GObject.signal_lookup('notification-received', Vte.Terminal):
     AVAILABLE = ['CommandNotify']
 else:
     AVAILABLE = []
 
 class CommandNotify(plugin.Plugin):
     capabilities = ['command_watch']
-    watched = set()
 
     def __init__(self):
-        self.update_watched()
+        self.watched = {}
         Notify.init('TerminatorX')
-        return None
+        for terminal in Terminator().terminals:
+            self.attach_terminal(terminal)
 
-    def attach_terminal(self, _terminal):
-        """Watch a terminal created after this plugin loaded."""
-        self.update_watched()
+    def attach_terminal(self, terminal):
+        if terminal in self.watched or getattr(terminal, '_closed', False):
+            return
+        vte = terminal.get_vte()
+        if vte is not None:
+            handler = vte.connect('notification-received', self.notification_received)
+            self.watched[terminal] = (vte, handler)
 
-    def update_watched(self):
-        """Updates the list of watched terminals"""
-        new_watched = set()
-        for term in Terminator().terminals:
-            new_watched.add(term)
-            if not term in self.watched:
-                vte = term.get_vte()
-                term.connect('focus-out', self.update_watched_delayed, None)
-                vte.connect('focus-out-event', self.
-                    update_watched_delayed, None)
-                notify = vte.connect(
-                    'notification-received', self.notification_received, term)
-            else:
-                notify = None
-        self.watched = new_watched
+    def detach_terminal(self, terminal):
+        watch = self.watched.pop(terminal, None)
+        if watch is not None:
+            vte, handler = watch
+            if vte.handler_is_connected(handler):
+                vte.disconnect(handler)
 
-    def update_watched_delayed(self, term, event, arg1 = None):
-        def add_watch(self):
-            self.update_watched()
-            return False
-        GLib.idle_add(add_watch, self)
-        return True
+    def unload(self):
+        for terminal in list(self.watched):
+            self.detach_terminal(terminal)
 
-    def notification_received(self, vte, summary, body, _terminator_term):
-        Notify.Notification.new(summary, body, 'terminator').show(
-            ) if not vte.has_focus() else None
-        return None
+    def notification_received(self, vte, summary, body):
+        if not vte.has_focus():
+            Notify.Notification.new(summary, body, 'terminator').show()
 

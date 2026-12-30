@@ -16,7 +16,8 @@ from .factory import Factory
 from .container import Container
 from .editablelabel import EditableLabel
 from .translation import _
-from .util import err, dbg, enumerate_descendants, make_uuid, logical_parent
+from .util import (bind_popup_menu, dbg, enumerate_descendants, err,
+                   logical_parent, make_uuid)
 from . import agentstate
 
 
@@ -298,12 +299,17 @@ class Notebook(Container, Gtk.Notebook):
         GObject.GObject.__init__(self)
         self.terminator = Terminator()
         self.window = window
+        # Reapplying preferences must preserve the live page-to-pane maps.
+        self.last_active_term = {}
+        self.last_maximised_term = {}
         GObject.type_register(Notebook)
         self.register_signals(Notebook)
         self.connect('switch-page', self.deferred_on_tab_switch)
         self.connect('scroll-event', self.on_scroll_event)
         self.connect('create-window', self.create_window_detach)
         self.connect_after('drag-failed', self.on_tab_drag_failed)
+        self.connect('page-reordered', self.on_page_reordered_dirty)
+        self.connect('destroy', self._on_destroy)
         self.configure()
 
         self.set_can_focus(False)
@@ -336,11 +342,6 @@ class Notebook(Container, Gtk.Notebook):
 
     def configure(self):
         """Apply widget-wide settings"""
-        # FIXME: The old reordered handler updated Terminator.terminals with
-        # the new order of terminals. We probably need to preserve this for
-        # navigation to next/prev terminals.
-        #self.connect('page-reordered', self.on_page_reordered)
-        self.connect('page-reordered', self.on_page_reordered_dirty)
         self.set_scrollable(self.config['scroll_tabbar'])
 
         if self.config['tab_position'] == 'hidden':
@@ -366,9 +367,6 @@ class Notebook(Container, Gtk.Notebook):
 #        style.xthickness = 0
 #        style.ythickness = 0
 #        self.modify_style(style)
-        self.last_active_term = {}
-        if not hasattr(self, 'last_maximised_term') or self.last_maximised_term is None:
-            self.last_maximised_term = {}
         self._scroll_acc = 0.0
         self._select_tab_scroll()
 
@@ -402,12 +400,14 @@ class Notebook(Container, Gtk.Notebook):
 
         self.detach_tab(child)
         self.disconnect_child(child)
+        if label is not None:
+            label.destroy()
         # One tab left used to throw the notebook away. That closes the
         # tab list. Leave the list up, and open it on the new window too.
         self._drop_empty_pages()
         if self.get_n_pages() == 0:
-            top = self.get_toplevel()
-            self._unparent_from_window()
+            top = logical_parent(self)
+            self._discard_from_window()
             if top is not None and hasattr(top, 'hoover'):
                 top.hoover()
         else:
@@ -571,7 +571,7 @@ class Notebook(Container, Gtk.Notebook):
         lmt = None
         if hasattr(self, 'last_maximised_term') and self.last_maximised_term is not None:
             lmt = self.last_maximised_term.pop(widget, None)
-        self.remove(widget)
+        self.remove(widget, keep_tab_label=True)
 
         maker = Factory()
         if vertical:
@@ -637,15 +637,18 @@ class Notebook(Container, Gtk.Notebook):
         dbg('adding a new tab')
         self.newtab(widget=widget, metadata=metadata)
 
-    def remove(self, widget):
+    def remove(self, widget, *, keep_tab_label=False):
         """Remove a widget from the container"""
         page_num = self.page_num(widget)
         if page_num == -1:
             err('%s not found in Notebook. Actual parent is: %s' %
                     (widget, widget.get_parent()))
             return(False)
+        label = self.get_tab_label(widget)
         self.remove_page(page_num)
         self.disconnect_child(widget)
+        if label is not None and not keep_tab_label:
+            label.destroy()
         try:
             from .session import try_mark_dirty
             try_mark_dirty('notebook.remove')
@@ -655,10 +658,9 @@ class Notebook(Container, Gtk.Notebook):
 
     def replace(self, oldwidget, newwidget):
         """Replace a tab's contents with a new widget"""
-        page_num = self.page_num(oldwidget)
+        metadata = self.get_child_metadata(oldwidget)
         self.remove(oldwidget)
-        self.add(newwidget)
-        self.reorder_child(newwidget, page_num)
+        self.add(newwidget, metadata)
 
     def swap_child(self, old_widget, new_widget):
         """Replace page contents in-place; keep tab label and page number.
@@ -669,6 +671,9 @@ class Notebook(Container, Gtk.Notebook):
         if page_num == -1:
             raise ValueError('swap_child: %s not in Notebook' % old_widget)
         label = self.get_tab_label(old_widget)
+        replace_label = Factory().isinstance(new_widget, 'Terminal')
+        if replace_label:
+            metadata = self.get_child_metadata(old_widget)
         lat = None
         if hasattr(self, 'last_active_term'):
             lat = self.last_active_term.pop(old_widget, None)
@@ -677,32 +682,18 @@ class Notebook(Container, Gtk.Notebook):
             lmt = self.last_maximised_term.pop(old_widget, None)
 
         self.disconnect_child(old_widget)
-        # Keep the label widget; detach page without destroying the label
+        # Keep the label through the swap so its metadata or widget can be reused.
         self.detach_tab(old_widget)
 
-        maker = Factory()
-        if maker.isinstance(new_widget, 'Terminal'):
+        if replace_label:
             # Re-insert via newtab so signals + TabLabel stay consistent
-            metadata = {'tabnum': page_num}
-            if label is not None and hasattr(label, 'get_custom_label'):
-                custom = label.get_custom_label()
-                if custom:
-                    metadata['label'] = custom
-            locked = False
-            if label is not None and hasattr(label, 'get_locked'):
-                try:
-                    locked = bool(label.get_locked())
-                except Exception:
-                    locked = False
+            if label is not None:
+                label.destroy()
             self.newtab(widget=new_widget, metadata=metadata)
             if lat is not None:
                 self.last_active_term[new_widget] = lat
             if lmt is not None and hasattr(self, 'last_maximised_term') and self.last_maximised_term is not None:
                 self.last_maximised_term[new_widget] = lmt
-            if locked:
-                new_label = self.get_tab_label(new_widget)
-                if new_label is not None and hasattr(new_label, 'set_locked'):
-                    new_label.set_locked(True)
         else:
             self.insert_page(new_widget, label, page_num)
             self._pack_tab(new_widget)
@@ -734,6 +725,8 @@ class Notebook(Container, Gtk.Notebook):
             metadata['label'] = label.get_custom_label()
         else:
             dbg('don\'t grab the label as it was not customised')
+        if label is not None and label.get_locked():
+            metadata['locked'] = True
         return metadata
 
     def _pack_tab(self, widget):
@@ -827,7 +820,7 @@ class Notebook(Container, Gtk.Notebook):
         btn = self._icon_button(
             ('list-add-symbolic', 'tab-new-symbolic'),
             _('Open a new tab'), 'terminator-tab-add')
-        btn.connect('clicked', lambda *_a: self.newtab())
+        self.connect_child(btn, 'clicked', lambda *_a: self.newtab())
         btn.show_all()
         self._new_tab_btn = btn
         self.set_action_widget(btn, Gtk.PackType.END)
@@ -898,8 +891,8 @@ class Notebook(Container, Gtk.Notebook):
         else:
             parent.add(shell)
 
-    def _unparent_from_window(self):
-        """Leave the window, taking the tab-list shell with this notebook."""
+    def _discard_from_window(self):
+        """Dispose of an empty notebook and its tab-list shell."""
         holder = logical_parent(self)
         if holder is not None:
             holder.remove(self)
@@ -909,14 +902,12 @@ class Notebook(Container, Gtk.Notebook):
                 parent.remove(self)
         shell = getattr(self, '_tab_shell', None)
         self._tab_shell = None
-        if shell is None:
-            return
-        try:
+        if shell is not None:
             shell._tab_shell_notebook = None
             if self.get_parent() is shell:
                 shell.remove(self)
-        except Exception:
-            pass
+            shell.destroy()
+        self.destroy()
 
     def _on_tab_toolbar(self, which):
         """New, back and forward in the sidebar. Back and forward do not wrap."""
@@ -1288,8 +1279,8 @@ class Notebook(Container, Gtk.Notebook):
         menu.append(Gtk.SeparatorMenuItem())
         add('_Close Pane', state['close'],
             lambda: self._close_sidebar_pane(page, pane))
+        bind_popup_menu(self, '_pane_menu', menu)
         menu.show_all()
-        self._pane_menu = menu
         menu.popup_at_pointer(event)
         return True
 
@@ -1748,6 +1739,8 @@ class Notebook(Container, Gtk.Notebook):
             source.disconnect_child(page)
         try:
             source.detach_tab(page)
+            if label is not None:
+                label.destroy()
             target = self.get_nth_page(page_index)
             if target is None:
                 self.newtab(widget=page, metadata=page_metadata)
@@ -1883,8 +1876,8 @@ class Notebook(Container, Gtk.Notebook):
         if remaining > 0:
             source._queue_sidebar_refresh()
             return False
-        win = source.get_toplevel()
-        source._unparent_from_window()
+        win = logical_parent(source)
+        source._discard_from_window()
         if win is not None and hasattr(win, 'hoover'):
             win.hoover()
         return False
@@ -2259,20 +2252,24 @@ class Notebook(Container, Gtk.Notebook):
                 self.remove_page(numpages)
 
     def hoover(self):
-        """Clean up any empty tabs and if we only have one tab left, die"""
+        """Collapse a one-page notebook or close its now-empty window."""
         self._drop_empty_pages()
-
-        if self.get_n_pages() == 1:
-            dbg('Last page, removing self')
-            child = self.get_nth_page(0)
-            self.remove_page(0)
-            parent = logical_parent(self)
-            self._unparent_from_window()
-            self.cnxids.remove_all()
-            parent.add(child)
-            del(self)
-            # Find the last terminal in the new parent and give it focus
-            terms = parent.get_visible_terminals()
+        if self.get_n_pages() > 1:
+            return
+        parent = logical_parent(self)
+        child = self.get_nth_page(0)
+        if child is not None:
+            self.remove(child)
+        self._discard_from_window()
+        if parent is None:
+            return
+        if child is None:
+            parent.hoover()
+            return
+        parent.add(child)
+        # Find the last terminal in the new parent and give it focus.
+        terms = parent.get_visible_terminals()
+        if terms:
             list(terms.keys())[-1].grab_focus()
 
     def page_num_descendant(self, widget):
@@ -2344,6 +2341,14 @@ class Notebook(Container, Gtk.Notebook):
                     'pane-maximise-changed', self._on_pane_maximise_changed)
             except Exception as ex:
                 dbg('notebook connect pane-maximise-changed: %s' % ex)
+
+    def _on_destroy(self, _widget):
+        handler = self._maximise_changed_handler
+        self._maximise_changed_handler = None
+        if handler is not None and self.window.handler_is_connected(handler):
+            self.window.disconnect(handler)
+        self.cnxids.remove_all()
+        self.pending_on_tab_switch_args = None
 
     def _on_pane_maximise_changed(self, window, terminal, active):
         if not hasattr(self, 'last_maximised_term') or self.last_maximised_term is None:
@@ -2717,10 +2722,7 @@ class TabLabel(Gtk.HBox):
         """Update the state of our close button"""
         if not self.config['close_button_on_tab']:
             if self.button:
-                self.button.remove(self.icon)
-                self.remove(self.button)
-                del(self.button)
-                del(self.icon)
+                self.button.destroy()
                 self.button = None
                 self.icon = None
             return
@@ -2836,9 +2838,8 @@ class TabLabel(Gtk.HBox):
         menu.append(Gtk.SeparatorMenuItem())
         add('_Close Terminal', state['close'],
             lambda: self.on_close(None))
+        bind_popup_menu(self, '_tab_menu', menu)
         menu.show_all()
-        # Keep the menu alive until it pops down.
-        self._tab_menu = menu
         menu.popup_at_pointer(event)
         return True
 

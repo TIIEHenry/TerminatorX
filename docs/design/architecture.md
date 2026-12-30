@@ -1,6 +1,6 @@
 # 架构与契约
 
-对应需求：TX-01、TX-02、TX-03、TX-04、TX-05、TX-06、TX-07、TX-08、TX-09、TX-10、TX-11、TX-12、TX-13。
+对应需求：TX-01、TX-02、TX-03、TX-04、TX-05、TX-06、TX-07、TX-08、TX-09、TX-10、TX-11、TX-12、TX-13、TX-14。
 
 范围：TerminatorX 进程内的模块关系。状态：当前有效。
 
@@ -10,7 +10,7 @@
 
 `terminator` 解析参数、取得会话锁、决定是否恢复，然后 `Terminator.create_layout`。布局完成后再拉起各个终端里的 shell。会话设置失败不能阻止窗口打开：创建布局失败时改为开一个新窗口。
 
-是否读取会话由 `launch_is_plain` 和 `launch_wants_restore` 决定。普通启动要同时满足：拿到 `session.lock`、没有指定布局（`layout_from_default`）、没有 `-e` / `-x` / `--working-directory` / `--configjson`。在此之上，`restore_last_session` 为真或带了 `--restore`，且没有 `--no-restore`，也没有消耗掉「下次启动不恢复」标记，才读 `session.json`。`--no-restore` 只跳过这一次读取。
+`launch_is_plain` 检查进程是否拿到 `session.lock`、使用默认布局来源（`layout_from_default`）且未指定 `-e`、`-x`、`--working-directory` 或 `-j` / `--config-json`。普通启动时，`launch_wants_restore` 再按[恢复开关与启动参数](../requirements/terminatorx.md#tx-01-普通启动恢复上次的布局)决定是否读取会话。
 
 ## 布局树
 
@@ -28,10 +28,10 @@
 
 | 动作 | 条件 | 结果 |
 |---|---|---|
-| 读会话 | 上一节的普通启动条件 | 把布局放进内部布局名，再 `create_layout` |
+| 读会话 | 满足[启动条件](#启动) | `plain_launch_action` 调用 `layout_after_exit_policy` 保留运行中快照或裁剪正常退出的布局。裁剪后为空则开新窗口，有终端才按会话布局恢复 |
 | 运行中保存 | 持有锁，且该窗口没有被标成排除 | 防抖写入完整布局 |
 | 正常退出保存 | `save_now(final=True)` | 先并上几秒内关掉的窗口，再只留锁定标签 |
-| 排除窗口 | `-e`、`-x`、非默认的 `-l`、`--configjson` 打开的窗口 | 这些窗口不进会话；进程仍可以保存后来的普通窗口。单独的 `--working-directory` 不排除窗口 |
+| 排除窗口 | `is_explicit_launch` 判定存在启动命令、非默认命名布局或 `--config-json` | `SessionManager.exclude_windows` 只标记本次新建的窗口。单独的 `--working-directory` 不排除窗口 |
 | 暂停写入 | 首选项「清除会话」或「下次使用先前的会话」 | 本次运行不再覆盖文件 |
 
 `--no-restore` 只跳过这一次读取，属主进程之后仍写。这和早期设计稿里「指定了 `-e` 就完全不写」不同，以本节为准。
@@ -46,9 +46,23 @@
 
 会话模块决定哪些 uuid 会留到下次；缓存模块按这个结果保留或丢掉文件。不要在终端里直接删缓存文件。
 
+异步写入按 UUID 合并，每个窗格最多等待一份原始快照。等待区的原始数据预算是 8 MiB。单份超预算快照可以独占空的等待区。正在转换的快照、转换临时数据和磁盘文件另计。放不下的窗格保持待保存状态，等待区腾空后优先重试。等待期间，按回车触发的命令前快照可在预算内更新已排队的内容，或额外加入一个窗格。
+
+每次异步写入或删除使用独立的令牌，完成后回收。工作线程在锁外转换快照、写临时文件并同步到磁盘。替换目标文件前持锁复核令牌。同步保存、删除、清空缓存和停用会使相应的旧任务失效，同一 UUID 再次使用时也不接受旧回调。
+
 ## 关闭确认
 
-提供方是 `terminatorlib/close_confirm.py`。窗格标题栏、终端菜单和窗口关闭都调用它。判断「有没有需要询问的进程」时，shell 本身不算，`close_confirm_ignore` 里的程序名也不算。
+窗格标题栏和终端菜单通过 `request_close_terminal` 发起关闭。标签和窗口调用 `Container.construct_confirm_close`。容器委托 `close_confirm.py` 汇总进程，忽略 shell 和 `close_confirm_ignore` 中的程序。进程检查返回 `None` 时由容器继续处理空闲 shell 的确认，已有结果时直接返回。入口和测试见[关闭确认](../../terminatorlib/README.md#关闭终端前确认运行中的程序)。
+
+## 资源释放
+
+窗格还在布局中时，`Terminal.close` 把关闭请求交给容器。`Container.closeterm` 先处理缩放和会话快照，移除并注销窗格，再调用脱离布局后的 `Terminal.close`。此时取消待执行的 GTK 回调，在 VTE 仍可用时处理回滚缓存和插件，销毁查找对话框和字号浮层。给 shell 发送 SIGHUP 后先等它写完历史，再释放 PTY。分割、拖动和最大化期间的临时移除不走这条释放路径。
+
+替换标签内容前用 `Notebook.get_child_metadata` 记录位置、自定义标题和锁定状态。移走页面时，只有仍需复用的标签控件可以保留。窗口移除或重新挂载左侧标签列表时一起移动外壳和 Notebook。最后一个分屏关闭或从字号缩放还原后，布局仍通过 `logical_parent` 找到窗口。
+
+查找对话框由窗格持有。跨窗口移动时，`Searchbar.sync_parent` 跟随窗格更新所属窗口。移走或关闭最后一个窗格后，`Window.hoover` 调用 GTK 的 `destroy()`，让标题栏按钮和回调一起释放。单独发出 `destroy` 信号会留下这些引用。
+
+菜单由 `util.bind_popup_menu` 跟踪。选项处理完或所属控件销毁后，在 GTK 空闲回调里销毁菜单。首选项同样等控件销毁回调完成后释放 Builder 和过滤模型。GTK 主题、系统字体和焦点设置由各自的进程级监听处理。X11 的隐藏热键按组合键共享，最后一个使用它的窗口销毁时解绑。
 
 ## 窗格外观
 
@@ -83,6 +97,8 @@ Ctrl+Shift+Z 同时放大窗格和字体。`_Vte.do_size_allocate` 在 VTE 计�
 ## 插件
 
 插件由 `terminatorlib/plugin.py` 加载，代码在 `terminatorlib/plugins/`。已经加载的插件不会因为新建终端而卸掉重装。新建终端自己补上 URL 匹配，再调用各插件的 `attach_terminal`。旧的 `save_last_session_layout` 不再负责本 fork 的会话。新会话逻辑在 `session.py`，不要把保存再挂回那个插件。
+
+关闭终端、注销窗口和禁用插件分别触发 `detach_terminal`、`detach_window` 和 `unload`。资源归属及测试见[插件入口](../../terminatorlib/plugins/README.md)。
 
 ## 已知限制
 

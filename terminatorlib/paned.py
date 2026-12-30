@@ -478,7 +478,7 @@ class Paned(Container):
                 cur_tabnum = notebook.get_current_page()
                 tabnum = notebook.page_num_descendant(self)
                 nth_page = notebook.get_nth_page(tabnum)
-                exiting_term_was_last_active = (notebook.last_active_term[nth_page] == widget.uuid)
+                exiting_term_was_last_active = (notebook.last_active_term.get(nth_page) == widget.uuid)
                 if exiting_term_was_last_active:
                     first_term_sibling = enumerate_descendants(self)[1][0]
                     notebook.set_last_active_term(first_term_sibling.uuid)
@@ -503,7 +503,7 @@ class Paned(Container):
             parent.remove(self)
             self.cnxids.remove_all()
             parent.add(sibling, metadata)
-            if cur_tabnum:
+            if cur_tabnum is not None:
                 notebook.set_current_page(cur_tabnum)
             if focus_sibling:
                 first_term_sibling.grab_focus()

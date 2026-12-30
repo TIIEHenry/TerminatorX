@@ -1,8 +1,9 @@
+# 验收：TX-01.1、TX-01.5。
 """m31 E2E: session restore guard rails (import-safe, see harness.py).
 
 11-missing-cwd   saved cwd deleted between runs -> that pane restores in ~,
                  the others keep their dirs; layout intact.
-12-crash-marker  a stale ``restoring`` marker (previous restore crashed)
+12-crash-marker  a stale ``restoring`` marker (fallback restore also crashed)
                  -> restore skipped, session.json moved to .crashed, marker
                  cleared, and the fresh run writes a new session.
 13-lock-held     another instance holds session.lock -> this instance
@@ -56,7 +57,9 @@ def s12_crash_marker(app):
     seeded = open(app.session_path).read()
     marker = os.path.join(app.state_dir, 'restoring')
     with open(marker, 'w') as fh:
-        fh.write('%d\n' % int(time.time()))
+        # s9 checks the first crash. A crash *during fallback* is the
+        # case that must start empty to break a restore loop.
+        fh.write('%d\nsession.json\nfallback\n' % int(time.time()))
     app.launch()
     wait_for(lambda: len(app.shells()) == 1, 10, what='1 fresh shell')
     time.sleep(1.0)

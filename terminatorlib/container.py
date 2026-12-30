@@ -281,6 +281,14 @@ class Container(object):
             return(False)
 
         self.terminator.deregister_terminal(widget)
+        # The terminal no longer knows its window here. Drop title ownership
+        # on every close path, including a shell exiting on its own.
+        title = getattr(self.get_toplevel(), 'title', None)
+        if title is not None and hasattr(title, 'terminal_removed'):
+            try:
+                title.terminal_removed(widget)
+            except Exception as ex:
+                dbg('window title fallback on close failed: %s' % ex)
         widget.close()
         self.terminator.group_hoover()
         return(True)

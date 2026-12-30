@@ -1,6 +1,9 @@
-"""m18: prefs hints (0 = off, live files bounded per-file) and GC/seq locking."""
+# 验收：TX-14.4。
+"""m18: prefs hints (0 = off, live files bounded per-file) and GC/intent locking."""
 import queue
 import threading
+import types
+import uuid
 
 import pytest
 
@@ -47,13 +50,13 @@ def test_info_text_bad_values():
 
 
 @pytest.fixture
-def cache():
+def cache(monkeypatch):
     c = sb.ScrollbackCache()
-    saved = (c._queue, c._started, c._last_gc, c._bytes_since_gc, c._seq)
-    c._seq = {}
-    c._last_gc = None
-    yield c
-    c._queue, c._started, c._last_gc, c._bytes_since_gc, c._seq = saved
+    for attr, value in {'_queue': sb._WriteQueue(), '_started': False,
+                        '_last_gc': None, '_bytes_since_gc': 0, '_seq': {},
+                        '_deletes': {}, '_last_hash': {}, '_dirty': set()}.items():
+        monkeypatch.setattr(c, attr, value)
+    return c
 
 
 class _Spy(object):
@@ -68,18 +71,18 @@ class _Spy(object):
 def test_gc_check_reads_counter_under_lock(cache):
     cache._started = True
     cache._queue = queue.Queue()
-    real, log = cache._io_lock, []
+    real, log = cache._intent_lock, []
 
     class C(object):
         """counter whose truthiness records whether the lock is held"""
         def __bool__(self):
-            log.append(('read', real._is_owned())); return True
+            log.append(('read', real.locked())); return True
     cache._bytes_since_gc = C()
-    cache._io_lock = _Spy(real, log)
+    cache._intent_lock = _Spy(real, log)
     try:
         assert cache._maybe_queue_gc(set(), now=9000) is True
     finally:
-        cache._io_lock = real
+        cache._intent_lock = real
     assert ('read', True) in log and cache._bytes_since_gc == 0
 
 
@@ -91,41 +94,78 @@ def test_gc_check_zero_counter_does_not_set_last_gc(cache):
     assert cache._last_gc is None
 
 
-def test_bump_unlocked_takes_lock(cache):
-    real, log = cache._io_lock, []
-    cache._io_lock = _Spy(real, log)
-    try:
-        assert cache._bump('u') == 1
-    finally:
-        cache._io_lock = real
-    assert log == ['in', 'out']
+@pytest.fixture
+def flush(cache, monkeypatch, tmp_path):
+    monkeypatch.setattr(cache, '_dir', str(tmp_path))
+    monkeypatch.setattr(sb, '_sm_safe_keep', lambda _u: False)
+    monkeypatch.setattr(sb, '_sm_display_lost', lambda: False)
+    monkeypatch.setattr(sb, 'cache_exclusion', lambda _t, _c: False)
+    monkeypatch.setattr(sb, '_terminal_window_excluded', lambda _t: False)
+    monkeypatch.setattr(sb, 'in_alt_screen', lambda _t: False)
+    monkeypatch.setattr(sb, 'read_last_n_lines_raw',
+                        lambda *_a, **_kw: ('content', False))
+    uid = str(uuid.uuid4())
+    term = types.SimpleNamespace(vte=object())
+    return uid, lambda: cache._flush_uuid(term, uid)
 
 
-def test_bump_locked_no_deadlock(cache):
-    done = []
-    def run():
+def test_flush_publishes_matching_fresh_token_under_intent_lock(cache, flush, monkeypatch):
+    uid, admit = flush
+    entered = []
+    original = cache._queue.put_write
+
+    def put_write(item, *args, **kwargs):
+        assert cache._intent_lock.locked()
+        entered.append(item[4])
+        return original(item, *args, **kwargs)
+
+    monkeypatch.setattr(cache._queue, 'put_write', put_write)
+    admit()
+    assert cache._is_current(uid, entered[0])
+    admit()
+    assert len(entered) == 2
+    assert not cache._is_current(uid, entered[0])
+    assert cache._is_current(uid, entered[1])
+    assert cache._queue.qsize() == 1
+
+
+def test_flush_can_admit_on_thread_already_holding_io_lock(cache, flush):
+    uid, admit = flush
+    done = threading.Event()
+
+    def same_thread():
         with cache._io_lock:
-            done.append(cache._bump('u'))
-    t = threading.Thread(target=run); t.start(); t.join(2)
-    assert done == [1]
-    assert cache._io_lock.acquire(blocking=False)
-    cache._io_lock.release()
+            admit()
+        done.set()
+
+    thread = threading.Thread(target=same_thread, daemon=True)
+    thread.start()
+    assert done.wait(2)
+    thread.join(2)
+    assert uid in cache._seq
 
 
 def test_io_lock_is_reentrant():
     assert isinstance(sb.ScrollbackCache()._io_lock, type(threading.RLock()))
 
 
-def test_bump_waits_for_lock_held_by_other_thread(cache):
-    # the old lock.locked() check would skip locking here and race
-    got, started = [], threading.Event()
-    with cache._io_lock:
-        def other():
-            started.set(); got.append(cache._bump('v'))
-        t = threading.Thread(target=other); t.start()
+def test_flush_waits_for_intent_lock_held_by_other_thread(cache, flush):
+    uid, admit = flush
+    started, done = threading.Event(), threading.Event()
+
+    def other():
+        started.set()
+        admit()
+        done.set()
+
+    with cache._intent_lock:
+        t = threading.Thread(target=other, daemon=True)
+        t.start()
         assert started.wait(2)
-        t.join(0.2)
-        assert t.is_alive() and got == []
-        cache._seq['v'] = 41
+        assert not done.wait(0.2)
+        assert cache._queue.qsize() == 0
+        previous = cache._seq[uid] = object()
+    assert done.wait(2)
     t.join(2)
-    assert got == [42]
+    assert not cache._is_current(uid, previous)
+    assert cache._seq[uid] is cache._queue.get()[4]

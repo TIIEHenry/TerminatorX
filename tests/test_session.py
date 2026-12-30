@@ -285,7 +285,7 @@ class _Launch(object):
 
 
 def test_launch_wants_restore_skips_flags_but_lock_holder_still_writes(state_home):
-    """验收：TX-01.2。--no-restore 和关掉恢复都不读会话；锁的持有者仍可写。"""
+    """验收：TX-01.1、TX-01.2。--restore 只覆盖配置开关，跳过读取仍可写会话。"""
     plain = _Launch()
     assert launch_is_plain(True, plain) is True
     assert launch_wants_restore(True, plain, True, False) is True
@@ -294,6 +294,10 @@ def test_launch_wants_restore_skips_flags_but_lock_holder_still_writes(state_hom
     assert launch_wants_restore(True, skipped, True, False) is False
     forced = _Launch(no_restore=False, restore=True)
     assert launch_wants_restore(False, forced, True, False) is True
+    assert launch_wants_restore(False, forced, False, False) is False
+    assert launch_wants_restore(False, forced, True, True) is False
+    assert launch_wants_restore(False, _Launch(restore=True, no_restore=True), True, False) is False
+    assert launch_wants_restore(False, _Launch(restore=True, configjson='layout.json'), True, False) is False
     assert launch_is_plain(True, _Launch(working_directory='/tmp')) is False
     assert launch_is_plain(True, _Launch(command='htop')) is False
     assert launch_is_plain(False, plain) is False

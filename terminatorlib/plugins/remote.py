@@ -61,7 +61,6 @@ import getopt
 import argparse
 import re
 import psutil
-import asyncio
 import threading
 
 from typing import Optional, List
@@ -343,66 +342,76 @@ class RemoteProcWatch(object):
         self.remote_session_types = session_types
         self.poll_rate = poll_rate
         self.watches = dict() # pid -> None or (psutil.Process, RemoteSession)
-
-        self.quit = False
-        self.loop = asyncio.new_event_loop()
-        self.thread = threading.Thread(target=self._external_thread, daemon=True)
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self.thread = None
 
     def _has_remote_session(self, pid):
         """ check if this PID has a direct child with remote session """
-        children = psutil.Process(pid).children(recursive=True)
+        if pid is None or pid <= 0:
+            return None
+        try:
+            children = psutil.Process(pid).children(recursive=True)
+        except psutil.NoSuchProcess:
+            return None
         dbg(f"terminal PID {pid} has children: {children}")
         for child in children:
+            if self._stop.is_set():
+                return None
             with child.oneshot():
                 for remote_session in self.remote_session_types:
                     if remote_session.IsType(child):
                         return (child, remote_session)
         return None
 
-    def Register(self, pid):
-        """ watch PID for children """
-        if pid in self.watches:
-            return
-        dbg(f"adding new pid {pid}")
-        self.watches[pid] = None
-        # start poll thread if not yet started
-        if not self.thread.is_alive():
-            self.thread.start()
+    def set_pids(self, pids):
+        """Watch the registered terminals' live child PIDs."""
+        with self._lock:
+            if self._stop.is_set():
+                return
+            self.watches = {pid: self.watches.get(pid) for pid in pids}
+            if self.watches and self.thread is None:
+                self.thread = threading.Thread(target=self._poll, daemon=True)
+                self.thread.start()
+
+    def forget(self, pid):
+        with self._lock:
+            self.watches.pop(pid, None)
 
     def GetPIDProcInfo(self, pid):
         """ get current remote proc info """
-        if pid not in self.watches:
-            return None
-        return self.watches[pid]
+        with self._lock:
+            return self.watches.get(pid)
 
-    async def _poll(self):
+    def _poll(self):
         """ check psutil proc info """
-        while not self.quit:
-            for procPid in list(self.watches.keys()):
+        while not self._stop.is_set():
+            with self._lock:
+                pids = list(self.watches)
+            for pid in pids:
+                if self._stop.is_set():
+                    return
                 try:
-                    ret = self._has_remote_session(procPid)
-                    self.watches[procPid] = ret
-                except psutil.NoSuchProcess as e:
-                    dbg(f"removing proc: {procPid}")
-                    # pid has gone away
-                    del self.watches[procPid]
+                    result = self._has_remote_session(pid)
+                except psutil.NoSuchProcess:
+                    result = None
                 except Exception as e:
                     dbg(f"caught generic exception: {e}")
-            if len(self.watches) == 0:
-                dbg(f"no watches, leaving!")
-                self.quit = True
-                break
-            await asyncio.sleep(self.poll_rate)
+                    continue
+                with self._lock:
+                    if pid in self.watches:
+                        self.watches[pid] = result
+            self._stop.wait(self.poll_rate)
 
-    async def _async_main(self):
-        """ async stuff """
-        task = self.loop.create_task(self._poll())
-        await task
-
-    def _external_thread(self):
-        """ external event loop """
-        self.loop.run_until_complete(self._async_main())
-        self.loop.close()
+    def stop(self):
+        self._stop.set()
+        with self._lock:
+            self.watches.clear()
+            thread = self.thread
+        if thread is not None and thread is not threading.current_thread():
+            # Disable runs on the GTK thread. A slow process lookup must
+            # not stall the UI. The stopped worker can no longer add watches.
+            thread.join(timeout=0.5)
 
 class Remote(MenuItem):
     """
@@ -446,27 +455,53 @@ class Remote(MenuItem):
         # current terminals with a remote session found via polling
         self.currRemoteTerminals = dict() # terminal -> last profile
 
-        # timer callbacks
+        self.remote_proc_watch = RemoteProcWatch(self.remote_session_types)
         self.timeout_id = None
         self.watch_id = GLib.timeout_add(
-            1.0 * 1000,
+            1000,
             self._update_watches,
             None
         )
 
-        # Proc watch poller
-        self.remote_proc_watch = RemoteProcWatch(self.remote_session_types)
+    def detach_terminal(self, terminal):
+        self.currRemoteTerminals.pop(terminal, None)
+        self.remote_proc_watch.forget(terminal.pid)
+
+    def unload(self):
+        for attr in ('watch_id', 'timeout_id'):
+            source = getattr(self, attr)
+            setattr(self, attr, None)
+            if source is not None:
+                GLib.source_remove(source)
+        self.remote_proc_watch.stop()
+        profiles = list(self.currRemoteTerminals.items())
+        self.currRemoteTerminals.clear()
+        for terminal, profile in profiles:
+            try:
+                terminal.set_profile(None, profile=profile)
+            except Exception as ex:
+                err('Remote::unload: %s' % ex)
+        self.peers.clear()
+        self.remote_proc = None
+        self.remote_type = None
+        self.remote_cwd = None
 
     def _isNewlySpawned(self, pid):
-        proc = psutil.Process(pid)
-        return abs(time.time() - proc.create_time()) < 3
+        if not pid:
+            return False
+        try:
+            return abs(time.time() - psutil.Process(pid).create_time()) < 3
+        except psutil.NoSuchProcess:
+            return False
 
     def _update_watches(self, _):
         """
         Watch for new terminals in background
         """
-        for terminal in self.terminator.terminals:
-            self.remote_proc_watch.Register(terminal.pid)
+        terminals = list(self.terminator.terminals)
+        self.remote_proc_watch.set_pids({terminal.pid for terminal in terminals
+                                        if terminal.pid and terminal.pid > 0})
+        for terminal in terminals:
             ret = self.remote_proc_watch.GetPIDProcInfo(terminal.pid)
             if ret:
                 child, remoteType = ret
@@ -601,7 +636,8 @@ class Remote(MenuItem):
 
     def _on_clone_on_split(self, widget, data):
         """ handle check text box """
-        self.config['auto_clone'] = widget.get_active()
+        if self.watch_id is not None:
+            self.config['auto_clone'] = widget.get_active()
 
     def _poll_new_terminals(self, start_time):
         """
@@ -610,6 +646,7 @@ class Remote(MenuItem):
         """
         currPeers = self._get_all_terminals()
         if len(currPeers) != len(self.peers):
+            self.timeout_id = None
             # parent container changed, get the added child
             newPeers = [ x for x in currPeers if x not in self.peers ]
             if not len(newPeers):
@@ -621,7 +658,6 @@ class Remote(MenuItem):
             newTermUUID = newPeers[0]
             newTerminal = self.terminator.find_terminal_by_uuid(newTermUUID.urn)
             self._spawn_remote_session(newTerminal)
-            self.timeout_id = None
             self.newPeers = None
             return False
 
@@ -697,6 +733,8 @@ class Remote(MenuItem):
 
     def _split_axis(self, widget, terminal):
         """ handle upstream split command, called AFTER default handler """
+        if self.watch_id is None:
+            return
         dbg(f"handling split on terminal {terminal}!")
         # make sure original terminal still has remote session
         ret = self.remote_proc_watch._has_remote_session(terminal.pid)
@@ -731,6 +769,8 @@ class Remote(MenuItem):
         """
         clone callback, args: ( signal, terminal )
         """
+        if self.watch_id is None:
+            return
         signal, terminal = args
 
         ret = self.remote_proc_watch._has_remote_session(terminal.pid)

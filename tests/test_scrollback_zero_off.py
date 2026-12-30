@@ -1,5 +1,7 @@
+# 验收：TX-14.4。
 """m17: 0 means disabled for scrollback_cache_total_mb / ttl_days."""
 import os
+import sys
 import time
 import uuid as uuidlib
 
@@ -66,26 +68,30 @@ def test_nonzero_still_enforced(cache):
     assert not os.path.exists(old)
 
 
-def test_async_flush_bump_under_io_lock(cache, monkeypatch):
-    import queue
-    held = []
-    real = cache._bump
-    monkeypatch.setattr(cache, '_bump',
-                        lambda u: (held.append(cache._io_lock._is_owned()), real(u))[1])
-    saved_q = cache._queue
-    cache._queue = queue.Queue()
+def test_zero_disk_limits_keep_async_admission_locked_and_bounded(cache, monkeypatch):
+    from types import SimpleNamespace
 
-    class T(object):
-        vte = object()
-    monkeypatch.setattr(sb, '_vte_caps', lambda: {'range_format': 1, 'range': 1})
-    monkeypatch.setattr(sb, 'in_alt_screen', lambda t: False)
-    monkeypatch.setattr(sb, 'read_last_n_lines_raw', lambda *a, **k: ('hi', False))
-    monkeypatch.setattr(cache, '_config', {'scrollback_infinite': False}, raising=False)
-    u = str(uuidlib.uuid4())
-    cache._last_hash.pop(u, None)
-    try:
-        cache._flush_uuid(T(), u, sync=False)
-        assert held == [True]
-        assert cache._queue.get_nowait()[0] == 'write'
-    finally:
-        cache._queue = saved_q
+    cache.cfg.update(scrollback_cache_total_mb=0, scrollback_cache_ttl_days=0)
+    monkeypatch.setattr(cache, '_queue', sb._WriteQueue())
+    monkeypatch.setattr(cache, '_seq', {})
+    monkeypatch.setattr(cache, '_dirty', set())
+    monkeypatch.setattr(sb, '_sm_display_lost', lambda: False)
+    monkeypatch.setattr(sb, '_sm_safe_keep', lambda _u: False)
+    monkeypatch.setattr(sb, 'cache_exclusion', lambda *_a: False)
+    monkeypatch.setattr(sb, '_terminal_window_excluded', lambda _term: False)
+    monkeypatch.setattr(sb, 'in_alt_screen', lambda _term: False)
+    monkeypatch.setattr(sb, 'read_last_n_lines_raw', lambda *a, **k: ('history', False))
+    monkeypatch.setattr(sb, 'MAX_PENDING_WRITE_BYTES', sys.getsizeof('history'))
+    admitted = cache._queue.put_write
+
+    def record(item, **options):
+        assert cache._intent_lock.locked()
+        return admitted(item, **options)
+
+    monkeypatch.setattr(cache._queue, 'put_write', record)
+    first, second = str(uuidlib.uuid4()), str(uuidlib.uuid4())
+    for uid in (first, second):
+        cache._flush_uuid(SimpleNamespace(vte=object()), uid)
+    assert cache._queue.qsize() == 1
+    assert cache._queue.get()[1] == first
+    assert cache._dirty == {second}

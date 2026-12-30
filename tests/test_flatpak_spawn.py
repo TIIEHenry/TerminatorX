@@ -133,9 +133,11 @@ def _closable(pid):
     term.pid = pid
     term.terminator = type('App', (), {'terminals': [object(), term]})()
     term.cnxids = Signalman()
-    term.vte = object()
+    term.vte = type('Vte', (), {})()
     term.terminalbox = type('Box', (), {'remove': lambda self, widget: None})()
     term.get_toplevel = lambda: object()
+    term.get_parent = lambda: None
+    term.destroy = lambda: None
     term.emit = lambda *args, **kwargs: None
     term._wait_for_shell_exit = lambda *args, **kwargs: None
     return term

@@ -54,8 +54,8 @@ class MouseFreeURLHandler(plugin.Plugin):
     searchtext  = r"https?\:\/\/[^\s]+[\/\w]"
 
     def __init__(self):
-        self._attached_terms = set()
-        self.windows = []
+        self._attached_terms = {}
+        self.windows = {}
         self.connect_signals()
 
         self.keyb.bindkey_check_config(
@@ -79,31 +79,34 @@ class MouseFreeURLHandler(plugin.Plugin):
         """
         if terminal not in self._attached_terms:
             dbg("signal connect term:%s" % terminal)
-            terminal.connect('focus-in', self.on_focus_in)
-            self._attached_terms.add(terminal)
-        if not isinstance(getattr(self, 'windows', None), list):
-            self.windows = []
+            self._attached_terms[terminal] = terminal.connect('focus-in', self.on_focus_in)
         for window in Terminator().get_windows():
             if window in self.windows:
                 continue
-            window.connect('key-press-event', self.on_keypress)
-            self.windows.append(window)
+            self.windows[window] = window.connect('key-press-event', self.on_keypress)
+
+    def detach_window(self, window):
+        handler = self.windows.pop(window, None)
+        if handler is not None and window.handler_is_connected(handler):
+            window.disconnect(handler)
+
+    def detach_terminal(self, terminal):
+        handler = self._attached_terms.pop(terminal, None)
+        if handler is not None and terminal.handler_is_connected(handler):
+            terminal.disconnect(handler)
+        if self.cur_term is terminal:
+            try:
+                self.clear_search()
+            finally:
+                self.cur_term = None
+                self.vte = None
 
     def unload(self):
         dbg("unloading")
-        for term in list(getattr(self, '_attached_terms', ())):
-            try:
-                term.disconnect_by_func(self.on_focus_in)
-            except Exception:
-                dbg("no connected signals")
-        self._attached_terms = set()
-
-        for window in list(getattr(self, 'windows', ())):
-            try:
-                window.disconnect_by_func(self.on_keypress)
-            except Exception:
-                dbg("no connected signals")
-        self.windows = []
+        for terminal in list(self._attached_terms):
+            self.detach_terminal(terminal)
+        for window in list(self.windows):
+            self.detach_window(window)
 
         self.keyb.unbindkey(
                 [PluginUrlFindNext , PluginUrlActFindNext, "<Alt>j"])
@@ -133,17 +136,22 @@ class MouseFreeURLHandler(plugin.Plugin):
     def get_focussed_terminal(self):
         """iterate over all the terminals to find which, if any, has focus"""
         for terminal in Terminator().terminals:
-            if terminal.get_vte().has_focus():
+            vte = terminal.get_vte()
+            if vte is not None and vte.has_focus():
                 return(terminal)
         return(None)
 
     def on_focus_in(self, widget, event = None):
         dbg("focus-in clear url search buffer widget: %s" % widget)
         self.cur_term = self.get_focussed_terminal()
-        self.vte      = self.cur_term.get_vte()
+        self.vte = self.cur_term.get_vte() if self.cur_term is not None else None
         self.clear_search()
 
     def on_keypress(self, widget, event):
+        if self.vte is None:
+            self.on_focus_in(widget)
+            if self.vte is None:
+                return False
         act = self.keyb.keyaction(event)
         dbg("keyaction: (%s) (%s)" % (str(act), event.keyval))
 

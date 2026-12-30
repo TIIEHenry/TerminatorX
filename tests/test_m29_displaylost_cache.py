@@ -31,9 +31,10 @@ def cache(monkeypatch, tmp_path):
     c = sb.ScrollbackCache()
     monkeypatch.setattr(c, '_enabled', True, raising=False)
     monkeypatch.setattr(c, '_disabled_by_error', None, raising=False)
-    c._dirty, c._visit, c._tick, c._snap_at = set(), {}, 0, {}
-    c._snap_pending = {}
-    c._last_hash = {}
+    for attr, value in {'_dirty': set(), '_visit': {}, '_tick': 0,
+                        '_snap_at': {}, '_snap_pending': {}, '_last_hash': {},
+                        '_seq': {}, '_deletes': {}, '_queue': sb._WriteQueue()}.items():
+        monkeypatch.setattr(c, attr, value)
     reads = []
     monkeypatch.setattr(sb, 'read_last_n_lines_raw',
                         lambda *a, **k: (reads.append(1), ('x', False))[1])
@@ -47,7 +48,6 @@ def cache(monkeypatch, tmp_path):
     monkeypatch.setattr(c, 'delete_uuid', lambda u: deletes.append(u),
                         raising=False)
     monkeypatch.setattr(c, 'path_for', lambda u: str(tmp_path / u))
-    c._queue = types.SimpleNamespace(put=lambda item: writes.append(item))
     c.reads, c.writes, c.deletes = reads, writes, deletes
     return c
 
@@ -61,10 +61,12 @@ def test_interval_flush_skipped_when_display_lost(cache, lost, monkeypatch):
     # m32: display loss is sticky, so the timer stops itself
     assert cache._on_interval() is False
     assert cache.writes == [] and cache.reads == []
+    assert cache._queue.qsize() == 0
     assert str(t.uuid) in cache._dirty
     lost['lost'] = False
     cache._on_interval()
-    assert len(cache.writes) == 1
+    assert len(cache.reads) == 1 and cache._queue.qsize() == 1
+    assert cache._queue.get()[0:2] == ('write', str(t.uuid))
 
 
 def test_terminal_close_flush_skipped_when_display_lost(cache, lost):

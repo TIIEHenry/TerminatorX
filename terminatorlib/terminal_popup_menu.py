@@ -12,7 +12,7 @@ from .version import APP_NAME
 from .translation import _
 from .terminator import Terminator
 from .factory import Factory
-from .util import err, dbg, spawn_new_terminator, logical_parent
+from .util import bind_popup_menu, err, dbg, spawn_new_terminator, logical_parent
 from .config import Config
 from .prefseditor import PrefsEditor
 from . import plugin
@@ -244,7 +244,6 @@ class TerminalPopupMenu(object):
         terminal = self.terminal
 
         menu = Gtk.Menu()
-        self.popup_menu = menu
         url = None
         button = None
         time = None
@@ -526,6 +525,7 @@ class TerminalPopupMenu(object):
             menu.remove(children[-1])
             children = menu.get_children()
 
+        bind_popup_menu(self, 'popup_menu', menu, terminal)
         menu.show_all()
         popped = False
         if anchor is not None:

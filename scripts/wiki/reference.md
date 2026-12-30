@@ -8,7 +8,7 @@
 
 `--json` 输出结构化报告；`baseline` 和不带选项的 `index` 本来就向标准输出打印 JSON。若配置声明了 `generated_index`，`index --check` 比较该文件与当前目录结果，文件不存在或内容不同时报告 `index-outdated` 并失败；`index --write` 把结果写进这个文件，内容没变时不动文件，报告里的 `written` 说明是否改动。相同输入产生相同目录，不加入运行日期。
 
-只有 `archive --apply`、`index --write` 和 `export-okf` 会写文件，`verify` 会运行配置里登记的命令；其余命令只读。
+只有 `archive --apply`、`move --apply`、`index --write` 和 `export-okf` 会写文件，`verify` 会运行配置里登记的命令；其余命令只读。
 
 ## 配置
 
@@ -50,31 +50,56 @@
 | `exclude` | 不由当前项目检查的目录或文件模式 | 本节 |
 | `orphan_ignore` | 可选，不检查有没有入口的路径 | [检查内容和边界](#检查内容和边界) |
 | `status_values` | 可选，补充项目自己的状态值及其类别 | 本节 |
-| `requirements` | 可选，需求文件与测试文件的位置 | [需求追踪](#需求追踪) |
+| `repos` | 可选，登记链接要指向的相邻仓库 | [相邻仓库和子模块](#相邻仓库和子模块) |
+| `status_frontmatter` | 可选，已有 frontmatter 的项目登记状态字段名，例如 `"status"` | 本节 |
+| `adopted_at` | 可选，接入时的提交；那时已有的文件不受只针对新文件的规则约束 | [接入起点](#接入起点) |
+| `requirements` | 可选，需求文件与测试文件的位置；多套编号时写成分组数组 | [需求追踪](#需求追踪) |
+| `product_map` | 可选，按用户目标查找产品行为和对应需求 | [产品地图](#产品地图) |
+| `capability_map` | 可选，按场景或路径查找可复用实现 | [能力地图](#能力地图) |
 | `verification` | 可选，要求写复核期限或要求人工核对的路径 | [核对记录与复核期限](#核对记录与复核期限) |
 | `reconcile` | 可选，文档与代码的名单对账 | [文档与代码对账](#文档与代码对账) |
 | `reviews` | 可选，审查入口 README 的位置 | [审查记录](#审查记录) |
 | `dir_budgets` | 可选，目录模式到文件数上限 | [目录文件数预算](#目录文件数预算) |
+| `size_limits` | 可选，页面和行的默认长度上限及忽略模式 | [页面大小](#页面大小) |
 | `baseline` | 可选，存量问题基线的 JSON 路径 | [存量问题基线](#存量问题基线) |
 | `generated_index` | 可选，JSON 生成目录的路径 | [命令选项](#命令选项) |
 | `archive_index` | 可选，`archive --apply --summary` 追加记录的历史索引 | [归档：先预览，再执行](#归档先预览再执行) |
 | `verify` | 可选，验证命令和要记录哈希的文件 | [验证记录](#验证记录) |
 | `remind` | 可选，提交时的文档提醒 | [提交时的文档提醒](#提交时的文档提醒) |
 
-配置按完整 JSON 解析。顶层，以及 `verification`、`requirements`、`verify`（含每条命令）、`reconcile`、`remind`（含 `watch` 条目、`threshold` 和 `block_at`）里写错的字段，报告 incomplete，不改用默认值。
+配置按完整 JSON 解析。顶层，以及 `verification`、`requirements`、`capability_map`、`verify`（含每条命令）、`reconcile`、`remind`（含 `watch` 条目、`threshold` 和 `block_at`）里写错的字段，报告 incomplete，不改用默认值。
 
 - `roots` 登记知识、过程和历史目录。历史目录可以在第一次归档时创建，其余登记目录和必需入口必须存在。
 - `modules` 登记模块路径和入口；小模块可以只有 README，省略 `docs` 字段。已有模块文档目录时再登记 `docs`。工具会发现未登记且未明确排除的 `docs/` 目录，独立前端或其他语言模块也需要登记。
 - `pages` 为特定文件补充角色和字符预算。可选 `id` 与 `scope` 用于检查当前文档的身份冲突。省略 scope 时，模块内按模块归属，其余按项目归属；历史版本可以保留相同逻辑 ID。历史豁免按已登记历史根的路径判断，当前文件不能只把页面角色写成 `archive` 来降低检查级别。
 - `exclude` 控制检查范围；它与给日常检索使用的 `.ignore` 是两套不同用途的规则。不要用检查排除规则把整个历史目录排除，否则无法核对历史链接。
+- 链接指向 `exclude` 里的路径时，看这个路径在被检查的快照里有没有文件：有文件，照常检查目标是否存在；一个文件都没有（只在本机检出的目录、构建产物、被排除的符号链接），目标无从核对，不报断链，报告的 `coverage.excluded_links` 按路径写出没检查的链接数，文本输出里是 `Links not checked` 一行。工作区检查和暂存检查在这一点上结果相同。
+- 工作区检查自动跳过 Git 忽略的未跟踪文件和目录，例如 Gradle 的 `build/` 和 `.gradle/`，这类目录不必再写进 `exclude`。已跟踪的文件不受忽略规则影响。链接指向被忽略的未跟踪文件时按目标不存在处理，因为其他克隆里没有这个文件；工作区检查的消息会写明它只在本机存在。确实要保留这类链接时，把所在目录写进 `exclude`，按上一条计数。项目根不在 Git 工作区里、没有 Git 或项目根本身被忽略时，工具读取全部文件，报告的 `coverage.git_ignored` 写 `not-applied`；跳过时写 `git-ignored-skipped`，暂存检查写 `index`。
+- 检查不进入符号链接目录，也不读指向项目根以外的符号链接；暂存检查任何符号链接都不读，索引里只有链接本身。文档本身是符号链接时，每篇报告一条 `unreadable`，其余文档照常检查；链接目标或登记的必需路径在符号链接目录的背后时，`broken-link`、`missing-entry` 的消息写出是哪个符号链接。处理办法有两种：内容在别处维护的，把符号链接写进 `exclude`，文档写它自己的路径，目录写 `路径/**`，指向它和它背后的链接按上面的规则计入 `coverage.excluded_links`；内容属于本仓库的，换成普通文件。
 
 文档正文不要求 frontmatter，也不禁止操作指南使用复选框。
 
-计划和决策记录在一级标题下第一行写状态，状态值归入 draft、active、blocked、current、finished、superseded、retired、open 几类；写法和默认值见[状态行](formats.md#计划决策记录和待处理项的状态行)。项目自己的状态值用 `status_values` 补充，例如 `"status_values": {"评审中": "draft"}`。计划默认是 `dev/plans/*`、审查目录的 `dev/reviews/*/README.md` 和 `dev/reviews/*/plan-*.md`，决策记录默认是 `docs/decisions/*` 与 `*/docs/decisions/*`，待处理项默认是 `dev/inbox/*/*.md`，可用 `remind.plans`、`remind.decisions`、`remind.inbox` 修改。
+### 文档类型与状态检查
 
-- 入口页链接到状态为 superseded 或 retired 的文档时报错 `links-replaced-document`；其他现行页面这样链接时只警告。决策记录互相引用不算，归档目录里的文档按历史处理。
-- 计划或决策记录缺少状态行时警告 `status-missing`，状态值无法识别时警告 `status-unknown`。
-- 计划的状态行可以写负责人。写了但不是 `human:` 或 `agent:` 前缀时报错 `owner-format`。`remind` 会列出执行中和阻塞的计划及负责人，多个 Agent 同时工作时用来确认谁在改什么。
+计划、候选方案、决策记录和待处理项共用 8 类状态。各类文档允许的状态和示例见[状态行](formats.md#计划决策记录和待处理项的状态行)。项目可以在 `status_values` 里补充同义词，例如 `{"评审中": "draft", "已取消": "finished"}`。
+
+同一路径匹配多种类型时，按下表从上到下取第一个匹配项。状态检查、计划的需求追踪和生命周期提醒都用这个类型。例如，`remind.plans` 设为 `["dev/*"]` 时，`dev/inbox/bug/title.md` 仍按待处理项检查。
+
+| 类型 | 可调整的配置 | 默认路径 | 排除的文件名 |
+|---|---|---|---|
+| 决策记录 | `remind.decisions` | `docs/decisions/*`、`*/docs/decisions/*` | 无 |
+| 待处理项 | `remind.inbox` | `dev/inbox/*/*.md` | `README.md` |
+| 计划（含审查） | `remind.plans` | `dev/plans/*`、`dev/reviews/*/README.md`、`dev/reviews/*/plan-*.md` | 无 |
+| 候选方案 | `remind.proposals` | `dev/proposals/*` | `README.md` |
+
+- 入口页链接到状态为 superseded 或 retired 的文档时报错 `links-replaced-document`；其他现行页面这样链接时只警告。决策记录互相引用被替代或废止的文档不算，归档目录里的文档按历史处理，角色是 `generated` 的页面（例如工具生成的目录页）不提醒。入口页链接到状态为 `draft` 的决策记录时警告 `links-draft-decision`，入口页本身也是决策记录时同样警告，避免把尚未采用的草案决策当作现行规范导航。
+- 计划、候选方案、决策记录或待处理项缺少状态行时警告 `status-missing`，提示里的示例是该类型允许的状态；状态值无法识别时警告 `status-unknown`。
+- 计划状态是"阻塞"但状态行里没写原因时警告 `plan-blocked-no-reason`。阻塞要写明在等什么，格式见[原因](formats.md#计划决策记录和待处理项的状态行)：`状态：阻塞。原因：等待 X 的接口评审。`。接入起点之前的旧文件不报，和 `plan-no-status` 一致。
+- 计划状态是"当前有效"时警告 `plan-status-current`。"当前有效"是决策记录的状态，计划描述一项会结束的工作：已完成的写"已完成"，被取代的写"被替代"；工作已落地、页面仍在描述现行行为时，把长期内容写回 `docs/` 再归档计划。frontmatter 经 `status_values` 映射成 current 的也报。计划写成 `open` 或 `retired` 时警告 `plan-status-invalid`。接入起点之前的旧文件不报。
+- 各类型其余合法状态子集检查（均只报警告，接入起点之前的旧文件不报）：决策记录只允许 `draft`、`current`、`superseded`、`retired`，写成 `active`、`blocked`、`finished`、`open` 时警告 `decision-status-invalid`；待处理项只允许 `open`、`finished`，其余类别警告 `inbox-status-invalid`；候选方案只允许 `draft`、`finished`、`superseded`、`retired`（不要求填写 `覆盖需求`），写成 `active`、`blocked`、`current`、`open` 时警告 `proposal-status-invalid`。
+- 计划或候选方案的状态类别为 `finished`、但原始状态词不是 `已完成` 或 `finished`（例如经 `status_values` 映射的 `已取消`、`不再实施`、`已否决`），且状态行未写 `原因：` / `Reason:` 时，警告 `status-end-no-reason`（接入起点之前的旧文件不报）。`status_values` 是全局映射，已映射到 `current` 的词（如 `采用`）不要用作候选方案结束词；只用 frontmatter 记状态时工具不从 frontmatter 读原因，需要补原因的文档应写状态行。
+- 已经用 frontmatter 记状态的项目可以登记字段名，例如 `"status_frontmatter": "status"`。登记后，没有状态行的页面从这个字段取状态；两处都写了时以状态行为准，类别不同时警告 `status-mismatch`，字段值无法识别时同样警告 `status-unknown`。字段值和状态行共用 `status_values` 映射，例如 `{"accepted": "current", "in_progress": "active"}`。工具只读 frontmatter 第一层的这一个字段，不读其他字段。不登记时工具不读 frontmatter。
+- 计划的状态行可以写负责人。写了但不是 `human:` 或 `agent:` 前缀时报错 `owner-format`。`remind` 会列出执行中和阻塞的计划及负责人，多个 Agent 同时工作时用来确认谁在改什么；阻塞的计划还会一并列出原因。
 
 ### 需求追踪
 
@@ -82,21 +107,70 @@
 
 需求编号默认匹配正则 `[A-Z][A-Z0-9]*-\d+`。已有需求用别的编号时，用 `id_pattern` 写出自己的格式，例如 `"id_pattern": "REQ-[A-Z]+-\\d{3}"` 匹配 `REQ-AUTH-001`，`"FR-\\d+(?:\\.\\d+)*"` 匹配 `FR-1.2`。验收编号总是需求编号加 `.` 和数字，例如 `REQ-AUTH-001.1`、`FR-1.2.1`。正则无效或能匹配空字符串时报告 incomplete。
 
+一个仓库里有几套各自编号的需求时，例如引擎和终端客户端都从 `PRD-001` 编起，把 `requirements` 写成数组，每组一个编号空间：
+
+```json
+"requirements": [
+  {"name": "engine", "files": ["docs/product/requirements.md"], "docs": ["docs/*", "core/*"], "tests": ["core/src/test/*"]},
+  {"name": "tui", "files": ["tui/docs/product/requirements.md"], "docs": ["tui/*"], "tests": ["tui/test/*"]}
+]
+```
+
+每组必须有唯一的 `name`，可以有自己的 `id_pattern`。重复编号只在组内检查。`docs` 列出哪些文档的引用归这一组，组自己的需求文件总是算在内；省略 `docs` 时所有文档都算。测试只按本组的 `tests` 扫描，所以要写明各组自己的测试位置，默认值 `*/tests/*` 会把其他组的测试也算进来。一份需求文件同时匹配两组的 `files` 时报告 incomplete。不需要分组的项目继续写成一个对象。
+
 | 规则 | 级别 | 含义 |
 |---|---|---|
 | `trace-unknown-ref` | 错误 | 现行文档或测试引用了不存在的需求编号或验收编号 |
-| `trace-duplicate-id` | 错误 | 同一需求编号定义了两次 |
+| `trace-duplicate-id` | 错误 | 同一需求组内的需求编号或验收编号定义了两次 |
 | `trace-status-missing` | 错误 | 需求下面没有可识别的状态行 |
-| `trace-acceptance-id` | 错误 | 验收子编号的前缀和所在需求不一致 |
-| `trace-no-design` | 警告 | 已接受、已实现或已验证的需求没有被任何非过程文档引用 |
+| `trace-acceptance-id` | 错误 | 验收编号不是所属需求编号加一段 `.数字`，或前缀和所在需求不一致 |
 | `trace-no-acceptance` | 警告 | 已接受及之后状态的需求没有验收条目 |
 | `trace-no-test` | 警告 | 已实现或已验证的需求有没标"（人工验证）"的验收条目，没被任何测试引用 |
 | `trace-manual-evidence` | 警告 | 验收条目标了"（人工验证）"，却没有对应的 `验收核对：<ID>，agent:<name>，YYYY-MM-DD。` 记录 |
 | `trace-check-not-manual` | 警告 | 没标"（人工验证）"的验收条目下写了验收核对记录；这条记录不能代替测试 |
 | `trace-no-evidence` | 警告 | 已验证的需求没有带链接的"证据："行 |
 | `trace-plan-scope` | 警告 | 未结束的计划没有"覆盖需求："一行；维护类工作写"覆盖需求：无（原因）"。审查目录中的计划不检查 |
+| `trace-requirements-location` | 警告 | 需求文件所在的根是过程或归档角色，需求在被废止前是现行知识，应放在知识根下 |
+| `trace-all-manual` | 警告 | 已实现或已验证、至少 2 条验收的需求，其验收条目全部只有人工验证、没有测试引用 |
 
-编号前缀是已定义编号中第一个数字之前的部分（`PW-11` 的前缀是 `PW-`），只有前缀相同的文字才会被当作引用，所以 `UTF-8`、`SHA-256` 不会误报。`dev/` 等过程目录中的引用只检查是否存在，不算设计引用。工具只确认编号引用存在，不判断测试是否真的覆盖了验收条件。
+编号前缀是已定义编号中第一个数字之前的部分（`PW-11` 的前缀是 `PW-`），只有前缀相同的文字才会被当作引用，所以 `UTF-8`、`SHA-256` 不会误报。文档和过程记录中已有的引用都检查编号是否存在。工具不要求每条需求都有设计引用或计划；轻量变化可以只保留需求条目与测试，不需要增加豁免字段。是否需要设计和计划由改动影响判断。工具只确认编号引用存在，不判断测试是否真的覆盖了验收条件。
+
+需求在被废止之前都是现行知识。`requirements.files` 匹配到的文件，所在根的角色是 process 或 archive 时，`check` 报 `trace-requirements-location`，提示把文件搬到知识根下，并用 `move` 命令搬迁。接入起点之前就在过程或归档根里的需求文件同样会报。
+
+`check --json` 的 `coverage.requirements` 按需求分组给出每组的证据分布（没分组时组名是 `default`）：`requirements` 是需求条数，`acceptance` 是验收条数，`tested` 是至少被一个测试引用的验收条数，`manual` 是只有人工验证、没有测试引用的条数，`untested` 是两者都没有的条数，`status` 是各状态的需求条数。文本输出在汇总里加一行，例如 `requirements[default]: 13 requirements, 55 acceptance items: 40 with tests, 3 manual only, 12 untested`。某个需求状态为已实现或已验证、至少有 2 条验收、且这些验收全部只有人工验证没有测试引用时，`check` 报 `trace-all-manual`：人工验证只用于命令证明不了的条目，能写成测试的先写测试，其余再标人工验证。
+
+### 产品地图
+
+默认关闭。同名页面不自动启用。先登记[需求追踪](#需求追踪)，再在配置顶层增加 `"product_map": {"files": ["docs/product-map.md"]}`。只接受 `files`，逐个列出项目内的 Markdown 相对路径，至少一项，不重复，不用通配符。配置无效时报告 incomplete。移动地图后同步改登记路径。
+
+| 规则 | 级别 | 检查内容 |
+|---|---|---|
+| `product-map-page` | 错误 | 登记的页面必须在检查范围里存在，角色为 knowledge，不能放在过程或归档目录。 |
+| `product-map-item` | 错误 | 每页至少一个用户目标。按[产品地图写法](formats.md#产品地图)检查目标重名和字段缺失、重复或空白。 |
+| `product-map-requirement` | 错误 | 逐个核对需求行的链接。目标须是本项目登记的需求标题，有有效状态且未废止。按目标文件区分同号需求，子编号必须属于所指需求。 |
+
+启用后，`index` 在原目录外增加 `product_map` 数组，依登记顺序、正文顺序输出来源 `path`、标题行号 `line`、目标 `goal`、`entry`、`action`、`visible_result` 和 `requirements`（每项含 `id` 和相对地图页的 `target`）。地图检查失败时停止生成，不覆盖旧索引。检查通过只能说明结构与引用符合要求，不能证明界面已经实现或操作已经验收。
+
+### 能力地图
+
+默认关闭。在配置顶层添加 `"capability_map": {"files": ["notes/README.md"]}` 启用。只接受 `files`，路径列表沿用[产品地图](#产品地图)的格式。填写需求字段时才需要配置[需求追踪](#需求追踪)。
+
+| 规则 | 级别 | 检查内容 |
+|---|---|---|
+| `capability-map-page` | 错误 | 页面在本仓库的检查范围内，角色为 `entry` 或 `knowledge`，位于过程与归档目录之外，未被替代或废止。用决策页登记能力时，状态必须为 `current`。普通模块 README 无需状态行。 |
+| `capability-map-item` | 错误 | 每页至少一项。按[能力地图写法](formats.md#能力地图)检查编号、必填字段和只允许一行的字段。 |
+| `capability-map-implementation` | 错误 | 按条目写法逐行核对复用入口及其本仓库目标。 |
+| `capability-map-requirement` | 错误 | 按[产品地图](#产品地图)的需求链接规则核对需求和验收编号。需求所在页不能被替代或废止。引用同组内重复定义的编号时失败，不同组的同号需求按目标文件区分。 |
+| `capability-map-decision` | 错误 | 链接指向本项目检查范围内状态为 `current` 的现行决策页。写有锚点时也核对该锚点。 |
+| `capability-map-verify` | 错误 | 验证命令名须在 `verify.commands` 中登记。 |
+
+检查、查询和索引都在各自的输入快照中逐段核对能力链接。目标须在本仓内，路径不得经过符号链接或 Git 子模块，即使后面有 `..`。填写需求字段时，每个需求文件只能属于一个需求组，归组有冲突时查询和索引生成均失败。
+
+启用后，`index` 增加 `capability_map` 数组。它和 `map --json` 的 `matches` 使用同一条目结构：来源 `path`、标题行号 `line`、能力名称 `name`、能力编号 `id`、`use_when`、`boundary`、`implementations`（每项含项目相对路径 `path` 和 `label`）、`requirements`（每项含 `id` 和 `target`）、`decisions`（每项含 `label` 和 `target`）和验证命令名数组 `verify`。需求和决策的 `target` 相对所在地图页。地图检查失败时停止生成，保留旧索引。模块路径和入口仍通过 `modules` 登记。
+
+能力地图的存量基线指纹区分条目和具体错误。需求关联报错时，指纹包含字段内容（含需求编号和分隔符）以及各链接当前的解析和有效性。单纯移动行号不改变指纹。升级后复核旧基线中的能力地图项，再更新已确认的存量项。
+
+检查确认登记内容与本仓库引用可用。符号是否存在、跨仓覆盖范围和验证结果需要另行核对。
 
 ### 核对记录与复核期限
 
@@ -154,7 +228,7 @@ python3 scripts/wiki/wiki.py export-okf --root . --out /tmp/project-okf
 
 ### 审查记录
 
-`reviews` 配置审查入口的位置，默认 `["dev/reviews/*/README.md"]`。每个匹配的 README 所在目录算一次审查：目录里除 `plan-*.md` 以外的 Markdown 文件都是分路文件，README 本身也可以直接写问题。写法见[审查问题](formats.md#审查问题)。
+`reviews` 配置审查入口的匹配模式，默认 `["dev/reviews/*/README.md"]`。模式用于识别已有文件，不能直接作为新建路径；新建位置按[项目适配](workflow.md#共享流程与项目适配)确定。每个匹配的 README 所在目录算一次审查：目录里除 `plan-*.md` 以外的 Markdown 文件都是分路文件，README 本身也可以直接写问题。写法见[审查问题](formats.md#审查问题)。
 
 工具把以问题编号开头的二级标题（例如 `## r01-1 …`）当作一条问题，读取它下面的第一行状态和"核对"表：
 
@@ -176,7 +250,9 @@ python3 scripts/wiki/wiki.py export-okf --root . --out /tmp/project-okf
 
 ### 目录文件数预算
 
-`dir_budgets` 把目录模式映射到文件数上限，例如 `{"dev/plans": 30, "dev/inbox/*": 30, "dev/reviews/*": 20}`。直接放在某个目录里的已登记 Markdown 文件超过上限时，报告 `dir-budget` 警告，提醒合并成小节或归档已结束的内容。不配置就不检查；项目模板的配置默认登记了上面三项。
+`dir_budgets` 把目录模式映射到文件数上限，例如 `{"dev/*": 50, "dev/plans": 30, "dev/inbox/*": 30, "dev/reviews/*": 20}`。直接放在某个目录里的已登记 Markdown 文件超过上限时，报告 `dir-budget` 警告，提醒合并成小节或归档已结束的内容。不配置就不检查；项目模板和参考项目的配置默认登记了上面四项，其中 `dev/*` 给 `dev/` 下其他子目录（如 proposals、roadmap、reports、iterations）一个兜底预算。
+
+一个目录可能同时命中多个模式。这时按最具体的模式判断：模式字符串最长的一个生效，这个目录只按它的上限报一次。例如 `dev/plans` 同时命中 `dev/*` 和 `dev/plans`，按更长的 `dev/plans` 的上限算。
 
 ### 存量问题基线
 
@@ -196,14 +272,100 @@ python3 scripts/wiki/wiki.py baseline --root . > docs/wiki-baseline.json
 
 新建历史匹配只检查主目标下的完整原路径，不推断旧布局的对应关系。存在其他历史根时，`check-new` 及暂存新增页检查会明确提示仍需查询这些目录。
 
+### 接入起点
+
+基线只记录 `check` 的错误。另有一些规则，在旧仓库上会要求改写成百上千份旧文档：每份计划补状态行、给每篇旧页找入口、把上千篇计划压到目录预算以内。以前项目只能把新规则限在一个专门的子目录里，或者给已完成的工作换一个不触发提醒的状态。
+
+配置 `"adopted_at": "<提交>"` 登记接入时的提交，可以写提交 ID、标签或分支名；工具把它解析成提交 ID，写进报告的 `coverage.adopted_at`。那个提交里已有的文件按路径算存量文件，下列规则对它们放宽：
+
+| 规则 | 对存量文件 |
+|---|---|
+| `status-missing`、`plan-no-status`、`plan-blocked-no-reason`、`plan-status-current`、`plan-status-invalid`、`decision-status-invalid`、`inbox-status-invalid`、`proposal-status-invalid`、`status-end-no-reason` | 不报 |
+| `orphan-page`、`orphan-asset` | 不报 |
+| `dir-budget` | 不计数，只数接入之后新增的文档 |
+| `trace-plan-scope` | 不报 |
+| 审查记录的格式规则 | 不检查；问题编号重复照常报 `review-duplicate-id` |
+| `plan-finished-not-archived`、`plan-stale`、`plan-idle`、`proposal-ended-not-archived`、`proposal-idle`、`proposal-no-status`、`inbox-finished-not-archived`、`inbox-stale`、`inbox-no-status` | 合并成一条 `legacy-lifecycle` 警告，写出每条规则的数量；`remind --all` 逐篇列出 |
+
+链接、锚点、页面预算、状态值、`status-mismatch` 等其余规则对存量文件照常检查，错误照样可以记进基线。存量文件改名或换目录后按新路径算，不再是存量。`adopted_at` 不是当前仓库里的提交、没有 Git，或者浅克隆里缺这个提交时，报告 incomplete。
+
+## 页面大小
+
+会持续增长的登记表、状态历史、计划和待处理清单如果不限制大小，单篇会膨胀到几 MB，单行会塞进几十万个字符。按关键词检索命中这样一行，就等于把整篇读进来。`check`（以及工作区模式下的 `remind`）对每篇非归档文档按默认上限检查，不需要逐页登记 `max_chars`：
+
+- 字符数超过 `error_page_chars`（默认 250000）、且这篇没有在 `pages` 里登记自己的 `max_chars` 时，`check` 报 `page-oversized-error` 错误并拦截提交（工作区 `remind` 降级为警告以便会话开始时可见），不再重复报 `page-oversized`。
+- 字符数未超过硬上限，但超过默认告警上限、且没有在 `pages` 里登记 `max_chars` 时，报 `page-oversized` 警告：过程角色（`process`，如 `dev/`）使用 `process_page_chars`（默认 30000），其余非归档文档使用 `page_chars`（默认 100000）。登记了 `max_chars` 的页面按 [`page-budget`](#检查内容和边界) 判断，不再重复报。处理办法是登记表只留未关闭的条目，已关闭的整页归档；确实需要这个长度时，在 `pages` 里给它登记 `max_chars`。
+- 任何一行超过 `line_chars`（默认 10000）时，每篇文档报一次 `line-oversized`，消息写出第一处超长行的行号、字符数，以及这篇共有几行超长。处理办法是一行写一条记录，不要把整张表塞进一行。
+- 工作区模式下（不带 `--staged`），如果当前仓库有 `AGENTS.md`，且向上到用户主目录（或文件系统根）的祖先目录里也存在 `AGENTS.md`，工具把它们的字符数相加；总和超过 `agents_stack_chars`（默认 15000）时，报 `agents-stack-oversized` 警告，列出各自字符数。嵌套子仓在很多 Agent 宿主里会同时加载父仓与本仓的 `AGENTS.md`，只应保留必须直接遵守的硬约束，细则放进 `docs/`。
+
+以上规则对接入起点（`adopted_at`）之前的旧文件照常报：存量大文件正是要被看见的对象。
+
+默认值用 `size_limits` 调整，所有字段都可省略：
+
+```json
+"size_limits": {
+  "page_chars": 100000,
+  "process_page_chars": 30000,
+  "error_page_chars": 250000,
+  "line_chars": 10000,
+  "agents_stack_chars": 15000,
+  "ignore": ["docs/generated/*"]
+}
+```
+
+- `page_chars`（默认 100000）、`process_page_chars`（默认 `min(30000, page_chars)`）、`error_page_chars`（默认 `max(250000, page_chars, process_page_chars)`）、`line_chars`（默认 10000）、`agents_stack_chars`（默认 15000）都必须是正整数；显式配置 `error_page_chars` 时不得小于 `page_chars` 或 `process_page_chars`。
+- `ignore` 是路径模式数组，命中的路径跳过上述大小与叠加检查，用于确实需要整篇留存的生成文件或导出件。
+
+前三条规则只读已经载入的正文，不额外读文件；`agents-stack-oversized` 只在工作区模式读取祖先目录中非符号链接的 `AGENTS.md`，不影响 `--staged` 索引快照隔离。
+
+两份入口文件内容重复时另有一条警告：同一目录里 `AGENTS.md` 和 `CLAUDE.md` 都存在、去掉首尾空白后逐字相同、且长度超过 200 个字符时，报告 `entry-duplicate`，建议保留一份、把另一份改成只含一行 `@AGENTS.md` 的导入。导入路径的大小写由 `broken-link` 一并检查。
+
+| 规则 | 含义 |
+|---|---|
+| `page-oversized` | 未登记 `max_chars` 的非归档页面超过 `size_limits.page_chars`（过程角色为 `process_page_chars`） |
+| `page-oversized-error` | 未登记 `max_chars` 的非归档页面超过硬上限 `size_limits.error_page_chars`（`check` 中为错误，工作区 `remind` 中为警告） |
+| `line-oversized` | 文档里有行超过 `size_limits.line_chars` |
+| `agents-stack-oversized` | 工作区模式下本仓与祖先目录的 `AGENTS.md` 字符数叠加超过 `size_limits.agents_stack_chars` |
+| `entry-duplicate` | 同目录的 `AGENTS.md` 与 `CLAUDE.md` 内容逐字相同 |
+
+### 相邻仓库和子模块
+
+一个系统由几个并列检出的仓库组成时，文档会链接到别的仓库。这类链接写相对路径，在配置里登记目标仓库：
+
+```json
+"repos": [
+  {"name": "FlymeAIEngine", "path": "../FlymeAIEngine"},
+  {"name": "AgenticUILibrary", "path": "../../Agents/AgenticUILibrary"}
+]
+```
+
+`name` 是字母、数字、`.`、`_`、`-` 组成的唯一名称，只用在报告里。`path` 相对项目根，必须在项目根以外，两个登记项的路径不能相同或互相包含。写错的登记项报告 incomplete。理由和备选做法见 ProjectWiki 仓库的 `docs/decisions/cross-repo-links.md`。
+
+现行文档里的相对链接解析后：
+
+| 目标位置 | 处理 |
+|---|---|
+| 在项目根内，且在没初始化的子模块里 | 不报错，计入这个子模块的未检查数量 |
+| 在登记的仓库里，仓库已检出 | 检查文件或目录是否存在（区分大小写）和锚点，错误报 `broken-link`、`broken-anchor`，级别和仓库内链接相同 |
+| 在登记的仓库里，仓库没检出 | 不报错，计入这个仓库的未检查数量 |
+| 越出项目根，不在任何登记的仓库里 | `unsupported-link`，消息里写出能打开的改法，没有时提示登记仓库 |
+
+**什么算已检出。** 登记仓库的目录存在且不为空。子模块在工作区里有自己的 `.git` 才算；暂存检查不读子模块的文件，索引只记录它的提交，所以暂存检查里子模块一律算没检出。
+
+每个没检出的仓库和子模块给一条 `repo-not-checked-out` 警告，写出未检查的链接数。报告的 `coverage.repos` 列出每个登记仓库的路径、状态（`checked-out`、`not-checked-out`、`no-git-head`）、读取方式、读到的 HEAD 提交和链接数；有子模块时，`coverage.submodules` 列出每个子模块是否检出。默认不因此失败，因为持续集成通常只检出一个仓库。`check --require-repos` 要求所有登记仓库和有链接指向的子模块都能读到，读不到时报告 incomplete，退出码 2，适合检出了全部仓库的集成环境。
+
+**读取方式。** 工作区检查读目标仓库的工作区，用于编辑反馈。`check --staged` 读目标仓库在检查开始时的 HEAD 提交，报告写出这个提交，结果可以复现；目录存在但没有 HEAD 提交时状态是 `no-git-head`，按没检出处理。只读被链接到的文件，不遍历整个仓库；指向仓库以外的符号链接不会被跟随，按目标不存在处理。
+
+**没做的。** 孤儿页判断、需求追踪和归档的链接改写只看本仓库。`archive` 不改写相邻仓库里的链接。提供方改了契约时提醒使用方、读目标仓库自己的配置判断目标是否已被替代，都还没做。
+
 ## 检查内容和边界
 
 当前支持：
 
 - 必需入口、模块入口、登记目录与未登记的 `docs/` 目录。
-- 常见内联链接、引用式链接和图片路径。相对路径只按当前文档位置解析，不回退到仓库根目录。
-- 路径大小写、ATX 标题锚点、重复标题后缀、显式 HTML `id` 或 `name` 锚点。
-- `AGENTS.md`、`CLAUDE.md` 中独立一行的 `@相对路径` 导入。其他宿主语法不在覆盖范围内。
+- 常见内联链接、引用式链接和图片路径。相对路径只按当前文档位置解析，不回退到仓库根目录。脚注定义 `[^名称]: …` 不算引用式链接定义，脚注正文里的链接照常检查。并排的两对方括号 `[甲][乙]` 只在页面定义了引用式链接时按引用式链接处理；页面里没有任何定义时它是普通文字，例如下标 `m[i][j]` 和并排的标签，以 `^` 开头的名称一律是脚注。
+- 路径大小写、ATX 标题锚点、重复标题后缀、标题末尾写的 `{#编号}`、显式 HTML `id` 或 `name` 锚点。
+- `AGENTS.md`、`CLAUDE.md` 中独立一行的 `@相对路径` 导入，以及文档 `依据：` / `Basis:` 行中的 `@<项目内相对路径>[#锚点]` 引用（相对项目根目录解析，随 `move`/`archive` 改写）。其他宿主语法不在覆盖范围内。
 - 页面总字符数，包括长行、表格和代码块。
 - 同一作用域下重复的当前文档 ID。
 
@@ -213,20 +375,23 @@ python3 scripts/wiki/wiki.py baseline --root . > docs/wiki-baseline.json
 
 | 规则 | 含义 |
 |---|---|
-| `missing-entry` | 必需入口、模块入口或登记目录不存在 |
+| `missing-entry` | 必需入口、模块入口或登记目录不存在。路径在符号链接目录的背后时，消息写出是哪个符号链接；这段说明不进基线指纹 |
 | `required-excluded` | 必需路径被 `exclude` 排除了 |
 | `unregistered-docs` | 发现了未登记、也未排除的 `docs/` 目录 |
-| `broken-link` | 链接目标不存在，或大小写不一致 |
+| `unregistered-markdown` | 警告：有 Markdown 文件不在任何登记的根、模块、页面或入口里，`check` 不读它们。报告的 `coverage.unregistered_markdown` 写出数量和前 20 个路径。登记它们所在的目录，或者排除 |
+| `broken-link` | 链接目标不存在，或大小写不一致。多写或少写一层 `../` 就能打开时，消息里写出改后的链接；目标在符号链接目录的背后，或只在本机存在（被 Git 忽略）时，消息里写出原因和处理办法。这些提示都不进基线指纹 |
 | `broken-anchor` | 目标文件里没有这个锚点 |
-| `missing-reference` | 引用式链接没有对应的定义 |
-| `unsupported-link` | 本机绝对路径、以 `/` 开头的路径，或越出项目根的相对路径 |
+| `missing-reference` | 页面定义了引用式链接，但 `[文字][名称]` 用到的名称没有定义。没有任何定义的页面不报告 |
+| `unsupported-link` | 本机绝对路径、以 `/` 开头的路径，或越出项目根且不在任何登记仓库里的相对路径。消息里同样写出能打开的改法，或者提示登记仓库 |
+| `repo-not-checked-out` | 警告：登记的相邻仓库或没初始化的子模块读不到，指向它的链接没有检查。消息写出链接数量 |
 | `unsupported-import` | `AGENTS.md`、`CLAUDE.md` 里的 `@` 导入不是本地路径 |
-| `unreadable-target` | 链接目标存在但读不出来，例如不是 UTF-8 |
+| `unreadable-target` | 链接带锚点，目标存在但读不出来，例如不是 UTF-8，或是符号链接；是符号链接时消息写出处理办法 |
 | `page-budget` | 页面超出登记的字符预算 |
 | `duplicate-current-id` | 同一作用域里两篇现行文档登记了相同 ID |
 | `name-case-collision` | 同一目录中有只差大小写的 Markdown 文件名 |
+| `watch-path-dead` | 警告：`remind.watch` 里的模式匹配不到任何文件，路径搬走了或写错了。文档模式一律报告。代码模式常按文件类型成组列出，某一类暂时没有文件不算：不含通配符的路径不存在时报告，含通配符的模式只在该组所有代码模式都匹配不到时报告。改成现在的路径，或者删掉这个模式 |
 
-除特别说明外，现行文档上是错误，归档文档上降为警告。文档本身读不出来时报告 `unreadable`。
+除特别说明外，现行文档上是错误，归档文档上降为警告。文档本身读不出来时（是符号链接，或不是 UTF-8）每篇报告一条 `unreadable`，其余文档照常检查，需要读正文的规则不再判断这篇文档。读不出来的是需求文件或审查目录里的文件时，检查报告 incomplete，因为需求和审查要整体核对。
 
 另有两条警告，用来发现越积越多却没人能找到的文件：
 
@@ -245,7 +410,11 @@ python3 scripts/wiki/wiki.py baseline --root . > docs/wiki-baseline.json
 
 工具同时捕获 HEAD 作为新增路径比较基线。没有首个提交时，基线为空，报告写明 `unborn`。对这次索引中新出现的文档，会在同一索引快照中查找 `archive/<完整原路径>`；命中时给出 `historical-path-match` 警告，不因同名阻止恢复或新建。还登记了其他历史目录时，另给一条 `legacy-history-unmatched`，提醒这些目录没有按路径比对。比较的是路径新增，不推断文本主题是否相同，也不把重命名自动视为新的知识身份。
 
-没有 Git 仓库、存在未合并索引项、配置没有暂存或必需输入无法读取时，命令返回 `incomplete` 和非零退出码。它不会退回工作区继续检查。子模块内部文档或其他不支持的文件模式也不会冒充已经验证。
+配置文件既不在索引里，也不在 HEAD 里（包括仓库还没有首个提交）时，说明项目还没有提交接入，没有可对照的已提交基线。这时 `check --staged` 和 `remind --staged` 不执行检查，报告 `config-not-committed` 警告，`result` 为 `not_checked`，`coverage.not_checked` 写明没有检查任何内容，退出码为 0，提交照常完成。接入脚本因此可以在同一个提交里一起提交配置和钩子。配置在 HEAD 里有、索引里却删掉了（这次提交会移除接入）仍报 `incomplete` 和退出码 2；配置在索引里（包括这次新加的）走正常检查。
+
+登记了相邻仓库（`repos`）时，暂存检查还读这些仓库在检查开始时的 HEAD 提交，不读它们的工作区，见[相邻仓库和子模块](#相邻仓库和子模块)。
+
+已经提交过配置后，没有 Git 仓库、存在未合并索引项、配置没有暂存或必需输入无法读取时，命令返回 `incomplete` 和非零退出码。它不会退回工作区继续检查。子模块内部文档或其他不支持的文件模式也不会冒充已经验证：符号链接在索引里只有链接本身，暂存检查不读它指向的内容，是文档时报告 `unreadable`。
 
 报告包含输入快照、工具版本、配置哈希、覆盖目录和未检查事项。暂存快照使用索引清单的 SHA-256 标识；这不是 Git commit 或 tree ID。工作区检查标明 `working-tree`，用于编辑反馈，不声称工作区是原子快照。
 
@@ -259,9 +428,9 @@ python3 scripts/wiki/wiki.py baseline --root . > docs/wiki-baseline.json
 
 不带选项的 `archive <路径>` 只预览，不写文件。路径可以是一份完整的 Markdown 文档，也可以是整个目录（例如一次审查）。预览给出：
 
-- 目的地 `archive/<原相对路径>`，保留文件名和目录结构。
+- 目的地 `<主归档根>/<原相对路径>`，保留文件名和目录结构；主归档根按[配置](#存量问题基线)选择，默认布局下为 `archive/`。
 - 要移动的文档、源内容哈希 `source_sha256`，以及整份操作计划的哈希 `plan_sha256`。归档目录时，`other_files_moved` 列出所有随目录移动的非 Markdown 文件，包括被 `exclude` 排除和未跟踪的文件；计划哈希覆盖目录里每一项的路径、类型、权限位和内容，空目录也算。
-- 要改写的链接：别的文档指向被移动文档的入链，被移动文档指向外部的出链。目录内部互相引用的链接随目录一起移动，不用改，也不列出。
+- 要改写的链接：别的文档指向被移动文档的入链，被移动文档指向外部的出链。目录内部互相引用的文档相对链接随目录一起移动，不用改，也不列出；指向目录内被移动文件的项目相对 `依据：` / `Basis:` `@` 引用会一并改写并列出。
 
 确认预览后执行：
 
@@ -269,7 +438,7 @@ python3 scripts/wiki/wiki.py baseline --root . > docs/wiki-baseline.json
 python3 scripts/wiki/wiki.py archive dev/plans/finished-work.md --root . --apply --expect <plan_sha256> --summary "一行说明"
 ```
 
-`--apply` 重新计算一遍计划，哈希和 `--expect` 一致才执行：移动文件或目录，改写预览列出的每个链接目标，文件的其余字节不变。被移动的文档内容没变，所以改写后的链接仍然指向原来那篇内容。给出 `--summary` 时，在历史索引（`archive_index`，默认 `archive/INDEX.md`）第一张表格的末尾追加一行"标题链接 | 说明"。
+`--apply` 重新计算一遍计划，哈希和 `--expect` 一致才执行：移动文件或目录，改写预览列出的每个链接目标，文件的其余字节不变。被移动的文档内容没变，所以改写后的链接仍然指向原来那篇内容。给出 `--summary` 时，在 `archive_index` 指定的历史索引第一张表格末尾追加一行"标题链接 | 说明"；未配置时使用 `<主归档根>/INDEX.md`，默认布局下为 `archive/INDEX.md`。索引必须已存在并含有 Markdown 表格，工具不创建索引。省略 `--summary` 时不追加索引记录。
 
 执行完自动对工作区运行一次 `check`，报告里的 `after_check` 是结果；检查有错误时返回 1。文件只移动，不暂存，提交前需要把删除和新路径一起暂存。执行前会把改写内容写入仓库内的临时文件，准备阶段失败时不移动源文件；提交阶段失败会尝试按相反顺序回滚，并在报告中列出失败或回滚不完整的原因。进程被强制终止时仍可能留下临时文件或中间状态，需按报告检查工作区。
 
@@ -277,14 +446,21 @@ python3 scripts/wiki/wiki.py archive dev/plans/finished-work.md --root . --apply
 
 | 规则 | 级别 | 含义 |
 |---|---|---|
+| `archive-unsafe-path` | 错误 | 源、目标或改写路径含符号链接或越出项目根 |
 | `archive-collision` | 错误 | 目的地已存在（包括空目录），或目的地的某一级上级路径是文件；即使字节相同也不覆盖 |
 | `archive-plan-changed` | 错误 | 计划哈希与 `--expect` 不同，要改写的文件在读取后又变了，或归档目录里有文件被增加、删除或修改；重新预览 |
 | `archive-index-unavailable` | 错误 | 给了 `--summary`，但历史索引不存在、没有表格，或说明不是一行 |
 | `archive-not-applied` | 错误 | 计划里有错误或 `archive-rewrite-manual`，所以没有执行 |
-| `archive-rewrite-manual` | 警告 | 某个链接写法无法机械改写（转义字符、百分号编码、同一行无法区分），需要手工修改；有这一项时 `--apply` 拒绝 |
+| `archive-rewrite-manual` | 警告 | 某个链接写法无法机械改写（转义字符、百分号编码、含分隔符目标、同一行无法区分），需要手工修改；有这一项时 `--apply` 拒绝 |
 | `archive-prepare-failed` | 错误 | 准备临时改写文件失败，移动尚未开始 |
+
+下列情况出现在提交阶段开始之后，工作区可能已经改动，按报告核对：
+
+| 规则 | 级别 | 含义 |
+|---|---|---|
 | `archive-apply-failed` | 错误 | 提交阶段失败，工具已尝试回滚 |
 | `archive-rollback-failed` | 错误 | 回滚没有全部完成，需要按报告检查并手工处理工作区 |
+| `archive-after-check-failed` | 错误 | 文件已经写入，但执行后的检查无法运行；报告保留已完成的写入 |
 
 预览和执行还会报告这些情况，但不阻止执行：
 
@@ -295,13 +471,48 @@ python3 scripts/wiki/wiki.py archive dev/plans/finished-work.md --root . --apply
 | `archive-unresolved-target` | 出链目标已经不存在，不给出新路径 |
 | `archive-non-markdown` | 目录里有非 Markdown 文件随目录移动，其中的链接没有检查；完整清单见 `other_files_moved` |
 
+源、目标和改写路径的任一级包含符号链接时拒绝；预览和执行前都会检查。搬迁使用不覆盖目标的原子移动；系统不支持时，普通文件可用硬链接移动，目录或跨文件系统无法安全移动时会失败。回滚只撤销本次完成的步骤，遇到其他写入者的文件不覆盖，并报告未完成的回滚和已写入的操作。工具没有全局锁，检查不能防止其他进程在检查后任意替换路径；执行期间应避免并发修改。
+
 工具不判断主题是否已经退役，不新增跳转页，也找不到登记文档以外的引用（例如代码注释、排除目录里的文件）。切出活文件中的历史片段和批量迁移暂不实现。
+
+## 搬迁文档
+
+`move <源> <目标>` 把一份放错位置的现行文档或整个目录搬到另一个已登记的位置，并改写受影响的链接。它和 `archive` 共用同一套搬迁核心：同样的预览、计划哈希、入链与出链改写、冲突检测、回滚，以及执行后运行一次 `check`。区别是目标由你指定，可以是任意已登记的位置，而不是归档根下与原路径对应的那个点；`archive` 还会在历史索引里登记一行，`move` 不登记。
+
+不带选项时只预览，不写文件：
+
+```bash
+python3 scripts/wiki/wiki.py move dev/decisions/engine.md docs/decisions/engine.md --root .
+```
+
+预览列出要移动的文件、`source_sha256`、整份计划的哈希 `plan_sha256`，以及要改写的链接（别的文档指向被移动文件的入链，和被移动文件里的出链）。目录内部互相引用的文档相对链接随目录一起移动，不用改；指向目录内被移动文件的项目相对 `依据：` / `Basis:` `@` 引用会一并改写。改写用的规则和 `archive` 一致，所以无法机械改写的链接会报 `archive-rewrite-manual`，解析不了的出链会报 `archive-unresolved-link`、`archive-unresolved-target`，目标冲突报 `archive-collision`，目录里的非 Markdown 文件报 `archive-non-markdown`。
+
+确认后执行：
+
+```bash
+python3 scripts/wiki/wiki.py move dev/decisions/engine.md docs/decisions/engine.md --root . --apply --expect <plan_sha256>
+```
+
+`--apply` 要求哈希与 `--expect` 一致，目标已存在（包括空目录）就拒绝，不覆盖也不自动编号；之后移动文件、改写链接、运行一次 `check` 并在 `after_check` 报告结果，失败时按和 `archive` 相同的方式回滚。文件只移动，不暂存。`move` 没有 `--summary`。
+
+目标文件名和源文件名相同、只换目录时，不做新建命名检查；改了文件名时，按新建规则检查目标路径，路径含空格、`#`、`%`、括号报 `name-unsafe-character` 错误。
+
+下列情况 `move` 拒绝执行：
+
+| 规则 | 级别 | 含义 |
+|---|---|---|
+| `move-destination-outside` | 错误 | 目标不在项目根内，或不在任何已登记的根（knowledge、process、archive）或模块文档目录之下 |
+| `move-source-protected` | 错误 | 源是配置文件、基线文件、生成目录里的文件或历史索引，或目录包含受保护路径，不能搬迁；`archive` 同样拒绝 |
+| `move-invalid` | 错误 | 源不存在、源与目标相同，或目标在源目录内部 |
+| `move-use-archive` | 错误 | 目标在归档根里；改用 `archive`，它还会登记历史索引。从归档里搬出来（恢复）用 `move` |
+
+搬迁如果让入口页链接的文档变成孤儿，或使 `generated_index` 过期，执行后的 `check` 会报出来。`generated_index` 覆盖了被移动的文件时，搬迁后运行 `index --write` 重新生成。
 
 ### 生成目录与 doctor
 
 `index` 输出包含当前和历史页的全量机器目录，每条记录标注 `role`。生成当前知识导航或默认检索集合时，调用方应过滤历史角色。`check-new`、`archive`、`index`、`doctor`、`verify` 使用工作区；`check --staged` 和 `remind --staged` 使用暂存快照，输出会明确标识这一区别。`remind --staged` 的行数从捕获的索引和 HEAD 内容计算，可能与实时 `git diff --numstat` 在二进制文件或特殊换行上略有差异。
 
-`doctor` 检查配置、明确的根历史忽略规则，以及当前 Git 钩子目录中的 ProjectWiki 钩子；其他钩子管理器和构建任务报告为 `unknown`，并给出 `hook-coverage` 说明。`.ignore` 没有排除已登记的历史根时报告 `archive-default-search`，钩子缺失或没有调用对应命令时报告 `hook-not-installed`，配置里没有 `remind` 时报告 `remind-not-configured`。`remind` 命令在同样情况下给出这条警告，退出码为 0。普通 `rg` 可以遵守 `.ignore`；任意 `grep`、`git grep` 或显式文件读取不受这项规则保证。这里的忽略是默认降噪，不是访问限制。
+`doctor` 检查配置、明确的根历史忽略规则，以及当前 Git 钩子目录中的三个 ProjectWiki 钩子（pre-commit、pre-merge-commit、commit-msg）；其他钩子管理器和构建任务报告为 `unknown`，并给出 `hook-coverage` 说明。`.ignore` 没有排除已登记的历史根时报告 `archive-default-search`，钩子缺失或没有调用对应命令时报告 `hook-not-installed`，配置里没有 `remind` 时报告 `remind-not-configured`。`remind` 命令在同样情况下给出这条警告，退出码为 0。普通 `rg` 可以遵守 `.ignore`；任意 `grep`、`git grep` 或显式文件读取不受这项规则保证。这里的忽略是默认降噪，不是访问限制。
 
 ## 提交时的文档提醒
 
@@ -320,52 +531,94 @@ python3 scripts/wiki/wiki.py archive dev/plans/finished-work.md --root . --apply
 }
 ```
 
-- `watch`：一组代码路径和对应文档。模式用 `fnmatch` 语法，`*` 可以跨目录。规则、模板和示例需要同步的项目可以再登记一组观察项，例如代码为 `docs/design/*`、`docs/principles/*`，文档为 `templates/*`、`demo/*` 和入口摘要。
-- `threshold`：从上次更新这些文档以来，累计提交次数或改动行数达到任一值时提醒。
+- `watch`：一组代码路径和对应文档。模式用 `fnmatch` 语法，`*` 可以跨目录。规则、模板和示例需要同步的项目可以再登记一组观察项，例如代码为 `docs/design/*`、`docs/principles/*`，文档为 `templates/*`、`demo/*` 和入口摘要。模式匹配不到任何文件时，`check` 给出 `watch-path-dead`，见[检查内容和边界](#检查内容和边界)。
+- `threshold`：从上次更新或复核这些文档以来，累计提交次数或改动行数达到任一值时，要求核对文档。核对后更新正文，或用带理由的复核 trailer 清零；这条提醒本身不阻断提交。
 - `block_at`：可选。累计量达到这个值后，新的提交如果继续改代码、又没有更新或复核文档，就会失败。不配置时永远只提醒。
 - `ask_user`：改动这些文件时，提醒 Agent 先向用户确认，除非用户已经要求这项修改。
 - `decisions`：可选，决策记录的位置，默认是 `docs/decisions/*` 与 `*/docs/decisions/*`。
-- `plans`、`inbox`：可选，计划和待处理项的位置，见[计划和待处理项的生命周期提醒](#计划和待处理项的生命周期提醒)。
+- `plans`、`proposals`、`inbox`：可选，计划、候选方案和待处理项的位置，见[计划和待处理项的生命周期提醒](#计划和待处理项的生命周期提醒)。
 - `plan_stale_days`：可选，执行中的计划和待分诊的待处理项多少天没有提交就提醒，默认 14。
+- `plan_idle_days`：可选，状态是草案或阻塞的计划，以及状态是草案的候选方案，多少天没有实质改动就提醒，默认 60。草案和阻塞不会结束工作，所以用一个更长的期限，避免正常搁置被频繁打扰。
 
-计数的起点是最近一次满足下列任一条件的提交：改了该组文档，或者提交信息带有 `Docs-Reviewed: <名称> <理由>` 这一行（Git trailer，写在提交信息最后一段）。确实复核过、文档不用改时，用这一行清零。没有写理由的 trailer 不清零。多个名称可用逗号分隔。
+计数的起点是最近一次满足下列任一条件的提交：对该组文档做了实质改动（见下面[什么算实质改动](#什么算实质改动)），或者提交信息带有 `Docs-Reviewed: <名称> <理由>` 这一行（Git trailer，写在提交信息最后一段）。确实复核过、文档不用改时，用这一行清零。没有写理由的 trailer 不清零。多个名称可用逗号分隔。
+
+接入提交是例外。第一次把配置文件（`docs/wiki.json`，或命令行指定的配置）加入仓库的提交算接入提交；取最早的一个（`git log --diff-filter=A`）。配置了 `adopted_at` 时，它指向的提交也算接入提交。接入提交往往改到几乎每个组的文档，又一次性引入已有代码，所以它改文档不让该组清零，它改代码也不计入累计量；只有提交信息里 `Docs-Reviewed` 写了该组名才清零。扫描继续向更早的提交回溯，接入之前累计的欠账照常算。配置从没提交过时没有接入提交，行为和过去一样。
+
+文档写好了但从未提交时，历史里没有可以起算的提交。`remind` 不把扫描范围内的代码改动算到这一组头上：累计量为 0，报告的 `watch_status` 里这一组的 `since` 写 `uncommitted docs`，并给出 `[info]` 提示 `docs-uncommitted`；文档提交后从那次提交起算。判断条件有三个：这一组在扫描范围内没有起点，HEAD 里没有文件匹配它的 `docs`，工作区里有。`remind --staged` 只看索引，不给这条提示：文档在本次提交里时按改了文档处理，文档还没暂存时照旧按整个扫描范围计数。
+
+历史遍历包含各分支提交。合并提交按 Git 的 combined 差异判断：只有在所有父提交对应列均标为新增或均标为删除的行才作为合并新增的文本修改；从各父提交继承或拼合的内容不在合并提交重复计数或清零，父提交仍照常遍历。文档还须按完整内容判断是否实质，计划和待处理项的过期天数沿用这一合并判据。二进制或特殊文件类型的合并修改计入提交数、行数为零。重复内容的来源可能无法从提交对象确定；此规则不推断人工解决冲突时的意图。
+
+#### 什么算实质改动
+
+判断一次提交里某个文档的改动是不是"实质"，从提交对象读取改动路径和内容，只对命中某个仍未清零的组的 `docs` 的文件判断；配对移动时还读取同一次提交里新增和删除的 Markdown 文件，其他类型的文件不读内容，只有内容完全相同才算纯移动；所需对象按提交批量读取，不逐文件启动 Git。`remind --staged` 对比捕获的 HEAD 与索引，历史和暂存使用同一判断规则：内容相同或只改链接、机械字段、状态行的删除和新增配对为纯移动，不清零；先配对完全相同内容，再配对机械改动，内容重复时按路径排序一对一配对。原文件仍在时新增的副本仍算新增。移动跨越观察组边界也按同一方式判断。
+
+不算实质（不让该组清零）：
+
+- 只改了工具识别的 Markdown 行内链接目标或 `依据：` / `Basis:` 行中的 `@` 引用目标，链接文字和可见标题没变；转义后的普通文字、代码块和行内代码里的写法按普通内容判断。
+- 只改了 frontmatter 顶层的 `updated`、`created`、`date`、`status`、`phase` 这些键的值，包括多行值；其他字段的多行内容按正文判断。
+- 只改了 `状态：`/`Status:` 状态行（关键词和取值见[状态行](formats.md#计划决策记录和待处理项的状态行)，中英文写法都算）。
+- 纯重命名或移动：忽略上面这些差别后内容相同。
+
+算实质（清零）：其余一切，包括新增、删除、改正文和改变正文顺序。只有首行开启、并有结束分隔符的 frontmatter 内的指定字段按机械字段处理；正文中同名普通字段的改动算实质；代码块及其他位置的 `Status:` 或 `状态：` 文字也不是状态行。项目根位于 Git 仓库子目录时，历史和暂存路径都相对项目根判断。`核对：` 和 `复核期限：` 行的改动算实质，因为那是核对声明。
 
 运行方式：
 
 | 命令 | 用途 | 退出码 |
 |---|---|---|
-| `remind` | 会话开始时汇总各组累计量 | 只提醒，退出码为 0；没有 Git 时为 2 |
+| `remind` | 会话开始时汇总各组累计量、计划状态、超大文档，并提醒安装未生效的 Git 钩子；默认文本输出会折叠重复警告、无变动观察组和长计划列表，加 `--all` 展开全部 | 只提醒，退出码为 0；没有 Git 时为 2 |
 | `remind --staged --message-file <文件>` | 提交时检查暂存的改动和待提交的信息 | 超过 `block_at` 且本次继续改代码未复核时为 1，否则为 0 |
 
+### 紧凑文本输出
+
+默认运行 `remind`（文本模式且不带 `--all`）时，输出按以下规则保持简短，避免在计划或告警很多的仓库里把会话上下文撑爆（`--json` 始终保留完整明细，不受折叠影响）：
+
+- 所有错误、`[user]` 提醒、提交与复核动作类提醒（`decision-sync`、`review-trailer-incomplete`、`review-trailer-unknown-group`、`docs-review-due`、`docs-review-overdue`、`docs-not-updated`），以及 `page-oversized-error`、`agents-stack-oversized`、`hooks-not-installed`、`legacy-lifecycle` 永远逐条完整输出，不折叠。
+- 其余批量生命周期或大小告警（如 `plan-stale`、`plan-no-status`、`page-oversized` 等）超过 3 条时合并为一行，列出前 3 个路径、总数和 `--all` 提示。
+- 观察组超过 5 组时只输出有改动、本次提交刚清零（`since: this commit`）或未提交文档的组，其余 0 提交组合并成一行提示。
+- 进行中或阻塞的计划超过 5 篇时，先输出汇总行，再按“进行中优先、阻塞其次”最多列出 5 篇，过长的阻塞原因截断到 80 个字符；不超过 5 篇时完整输出。
+
+加上 `--all` 可逐条展开全部警告、观察组、计划、完整阻塞原因以及接入前存量文件的生命周期提醒。
+
 配置里没有 `remind` 时，两条命令都报告警告 `remind-not-configured`，退出码为 0。commit-msg 钩子同样以退出码 0 结束，提交完成。没有 Git 时 `remind` 报告 incomplete，退出码为 2；`remind --staged` 读不到索引时同样为 2。
+
+`remind`（不带 `--staged`）在项目是 Git 工作区时还会检查当前生效的钩子目录里的 ProjectWiki 钩子：pre-commit、pre-merge-commit 或 commit-msg 缺失、不可执行或没有调用对应命令时，给出 `[user]` 警告 `hooks-not-installed`，写明缺哪个钩子和后果（缺 pre-merge-commit 时，没有冲突的合并不经过检查），并给两种装法——`git config core.hooksPath scripts/wiki/hooks`，或把 `check --staged`（pre-commit 和 pre-merge-commit）和 `remind --staged --message-file "$1"`（commit-msg）加进现有钩子（见[安装 Git 钩子](README.md#安装-git-钩子)）。因为改 `git config` 应当由用户决定，这条是 `[user]` 提醒，Agent 不要自己改。它复用 `doctor` 的判断：不是 Git 工作区，或钩子目录无法按 ProjectWiki 钩子识别时，不给这条，避免对其他钩子管理器误报。`remind --staged`（即运行在钩子里时）不检查钩子。退出码仍为 0。
 
 暂存模式在启动时捕获索引和 HEAD 的对象清单，本次改动的文件和行数都从这份清单计算：两边对象 ID 相同的路径不读取内容；符号链接、子模块和二进制文件计为改动的路径，但不计行数。行数用 Python 的 `difflib` 计算，只用于阈值提醒，可能与 `git diff --numstat` 略有差别。
 
 提交时会报告：
 
-- `docs-not-updated`：本次改了代码，对应文档没改，也没有复核 trailer。
-- `docs-review-due` / `docs-review-overdue`：累计量达到提醒值或拦截值。
+- `docs-not-updated`：本次改了代码，对应文档没改，也没有复核 trailer。这条是 `[info]` 信息提示，未达累计阈值时不要求复核、改文档或补 trailer。
+- `docs-review-due` / `docs-review-overdue`：累计量达到提醒值或拦截值，给出 `[agent]` 提醒要求复核；只有达到 `block_at` 且本次继续改代码未复核时才阻断。
 - `decision-sync`：本次改了决策记录，列出链接到它、但本次没有改动的现行文档。没有链接、直接复述结论的文档列不出来，仍需按关键词搜索。
 - `ask-user`：本次改了 `ask_user` 中的文件。
 - `review-trailer-incomplete`：提交信息里的 `Docs-Reviewed` 没有写理由，不清零计数。
+- `review-trailer-unknown-group`：`Docs-Reviewed` 写了理由，但名字不是任何 `remind.watch` 的 `name`。列出已配置的组名，说明这个名字不清零任何计数。一行用逗号写了多个名字时，只对不存在的那几个告警，存在的照常清零。
 - `human-claim-added`：本次暂存的 Markdown 文件新增了写着 `human:<名字>` 的行，例如核对行、核对表、负责人或签收。Agent 不得把自己写成 `human:`，工具又分不出是谁写的，所以这条是 `[user]` 提醒：确认名字对应的人确实做了这件事，否则改成 `agent:`。代码块和行内代码里的格式示例不算。
 - `remind-not-configured`：配置里没有 `remind`。提醒未启用，命令退出码为 0，提交继续完成。
 
-需要处理的提醒以 `[agent]` 或 `[user]` 开头：前者由 Agent 自己处理，后者需要告诉用户。`remind-not-configured` 只说明提醒未启用。工具不判断文档内容是否与代码一致。
+需要处理的提醒以 `[agent]` 或 `[user]` 开头：前者由 Agent 按提示处理，后者需要告诉用户。`[info]` 不要求消除，也不要求填写复核 trailer。已知代码变化使文档中的行为、接口或规则失实时，仍须在同一次改动中更新正文，不能等累计阈值。`remind-not-configured` 只说明提醒未启用。工具不判断文档内容是否与代码一致。
 
 ### 计划和待处理项的生命周期提醒
 
 `remind` 还会检查 `dev/` 下的计划页和审查目录的 README（路径默认 `dev/plans/*`、`dev/reviews/*/README.md`、`dev/reviews/*/plan-*.md`，可用 `remind.plans` 修改），状态从正文的状态行读取，写法见[状态行](formats.md#计划决策记录和待处理项的状态行)：
 
-- `plan-stale`：状态是"执行中"，但超过 `remind.plan_stale_days`（默认 14 天）没有提交改动过这个文件。
-- `plan-finished-not-archived`：状态已经是"已完成"，文件还留在 `dev/` 里；项目的"已取消"等同义值应在 `status_values` 中映射到 `finished`。
+- `plan-stale`：状态是"执行中"，但超过 `remind.plan_stale_days`（默认 14 天）没有对这个文件做过实质改动。天数从最后一次实质改动算起，跳过接入提交和只改链接或机械字段的提交，所以接入导入或批量改 frontmatter 的提交不会把计划的天数清零。和观察组的计数不同，`状态：` 行的改动在这里算实质：重新确认状态是对计划的更新。往回最多看 30 次提交，30 次内没有实质改动时按窗口里最老那次提交算天数（被这么多机械提交盖住的计划至少有那么旧，报它过期比漏报安全）。`inbox-stale` 用同样的算法。需要计算天数的计划、草案候选方案和待处理项最多并发读取 8 个文件；每个文件仍独立扫描最近 30 次提交，观察组的历史扫描上限仍为 2000 次提交。
+- `plan-idle`：状态是"草案"或"阻塞"，但超过 `remind.plan_idle_days`（默认 60 天）没有实质改动。提醒决定开始做、取消，或写明仍在等什么。
+- `plan-finished-not-archived`：状态已经是"已完成"或"被替代"，文件还留在 `dev/` 里；项目的"已取消"等同义值应在 `status_values` 中映射到 `finished`。
 - `plan-no-status`：计划页没有可识别的状态行。
+
+候选方案的提醒有三种。路径与匹配顺序见[文档类型与状态检查](#文档类型与状态检查)。
+
+- `proposal-idle`：状态保持"草案"超过 `remind.plan_idle_days` 天没有实质改动，提醒拍板转入计划/现行文档，或写明原因归档。
+- `proposal-ended-not-archived`：状态已经是 `finished`（含映射后的"不再实施"/"已否决"/"已取消"）、`superseded` 或 `retired`，文件还留在 `dev/` 里。确认去向或原因已记录后归档。
+- `proposal-no-status`：候选方案页没有可识别的状态行。
 
 待处理项默认是 `dev/inbox/*/*.md`（`dev/inbox/README.md` 和各类型目录里的 `README.md` 不算），可用 `remind.inbox` 修改：
 
 - `inbox-stale`：状态仍是"待分诊"，超过 `remind.plan_stale_days` 天没有提交改动过它。
 - `inbox-finished-not-archived`：状态已经是"已完成"，文件还留在 `dev/` 里。写明去向后归档。
 - `inbox-no-status`：没有可识别的状态行。
+- `legacy-lifecycle`：配置了 `adopted_at` 时，接入前已有的计划、候选方案和待处理项不逐篇提醒，上面几条合并成这一条，写出每条规则的数量；`remind --all` 逐篇列出。见[接入起点](#接入起点)。
 
 这些都是提醒，不拦截提交。
 
@@ -392,6 +645,9 @@ python3 scripts/wiki/wiki.py archive dev/plans/finished-work.md --root . --apply
 - `timeout`：秒数，默认 900，超时后终止并记为失败。
 - `summary_lines`：记录输出的几行，默认 2。
 - `summary_from`：`end`（默认）记录最后几行，适合测试框架；`start` 记录前几行，适合把结论写在第一行的命令，例如 `wiki.py check`。
+- `kind`：可选，`test`、`check` 或 `build` 之一，标明这条命令属于哪类验证；其他值是配置错误。不写 `kind` 的命令运行方式不变。
+
+`verify` 的输出里有布尔字段 `code_tests_registered`：所运行的命令里有任意一条 `kind` 为 `test` 时为真。没有时为假，并在记录里写明"未登记代码测试：本记录只证明所登记的检查命令，不证明代码"，提醒这份记录没有证明代码本身跑过测试。
 
 `verify` 依次运行全部命令，`verify tests check` 只运行列出的几条。输出是一段 Markdown，写明运行日期、Git HEAD、未提交文件数、配置文件和登记文件的 sha256 前缀，以及每条命令的目录、退出码、用时和输出摘要；只运行部分命令时列出没有运行的命令。把它原样放进计划的"验证"一节，再补充人工核对的内容。
 

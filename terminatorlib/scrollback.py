@@ -14,11 +14,12 @@ from __future__ import print_function
 
 import hashlib
 import os
-import queue
 import re
 import shutil
+import sys
 import threading
 import time
+from collections import OrderedDict
 
 import gi
 gi.require_version('Vte', '2.91')  # noqa: E402
@@ -74,7 +75,9 @@ def legacy_get_text_range(vte, start_row, start_col, end_row, end_col):
         finally:
             os.close(null)
     except OSError:
-        saved = None
+        # Opening /dev/null can fail *after* dup(2) succeeded. Keep the
+        # saved descriptor so the finally block closes it in that case too.
+        pass
     try:
         return vte.get_text_range(
             start_row, start_col, end_row, end_col, None)
@@ -472,6 +475,129 @@ def _export_via_write_contents(vte):
 
 TICK_TIME_BUDGET_S = 0.25
 REENABLE_COOLDOWN_S = 300
+MAX_PENDING_WRITE_BYTES = 8 * 1024 * 1024
+
+
+class _WriteQueue:
+    """Keep at most one waiting snapshot per terminal, in admission order."""
+
+    def __init__(self):
+        self._ready = threading.Condition()
+        self._jobs = OrderedDict()
+        self.pending_bytes = 0
+        self._retry_uuid = None
+        self._retry_scheduled = False
+        self._pre_command_bypass = False
+
+    @staticmethod
+    def _source_bytes(item):
+        payload = item[2]
+        return sys.getsizeof(payload[0] if isinstance(payload, tuple) else payload)
+
+    def _put(self, item):
+        kind = item[0]
+        key = item[:2] if kind in ('write', 'delete') else (kind,)
+        if kind == 'write':
+            previous = self._jobs.get(key)
+            if previous is not None:
+                self.pending_bytes -= self._source_bytes(previous)
+            self.pending_bytes += self._source_bytes(item)
+        self._jobs[key] = item
+
+    def _get(self):
+        key, item = self._jobs.popitem(last=False)
+        if key[0] == 'write':
+            self.pending_bytes -= self._source_bytes(item)
+        return item
+
+    def put(self, item):
+        with self._ready:
+            self._put(item)
+            self._ready.notify()
+
+    def get(self):
+        with self._ready:
+            self._ready.wait_for(lambda: self._jobs)
+            return self._get()
+
+    def qsize(self):
+        with self._ready:
+            return len(self._jobs)
+
+    def has_retry(self):
+        with self._ready:
+            return self._retry_uuid is not None
+
+    def take_retry(self):
+        with self._ready:
+            if self.pending_bytes:
+                return None
+            uuid_str = self._retry_uuid
+            self._reset_retry()
+            return uuid_str
+
+    def _reset_retry(self):
+        self._retry_uuid = None
+        self._pre_command_bypass = False
+
+    def schedule_retry(self):
+        with self._ready:
+            if self.pending_bytes or self._retry_uuid is None or self._retry_scheduled:
+                return False
+            self._retry_scheduled = True
+            return True
+
+    def retry_ready(self):
+        with self._ready:
+            self._retry_scheduled = False
+            return not self.pending_bytes and self._retry_uuid is not None
+
+    def put_write(self, item, pre_command=False):
+        uuid_str = item[1]
+        with self._ready:
+            waiting = self.pending_bytes
+            previous = self._jobs.get(item[:2])
+            reserved_for_other = self._retry_uuid not in (None, uuid_str)
+            if reserved_for_other:
+                if not pre_command or (previous is None and self._pre_command_bypass):
+                    return False
+            if previous is not None:
+                waiting -= self._source_bytes(previous)
+            # Let a single large snapshot through when otherwise empty.
+            # Reserve the next admission for a rejected terminal so a
+            # stream of small snapshots cannot starve its next attempt.
+            if (waiting and
+                    waiting + self._source_bytes(item) > MAX_PENDING_WRITE_BYTES):
+                if self._retry_uuid is None:
+                    self._retry_uuid = uuid_str
+                return False
+            self._put(item)
+            if self._retry_uuid == uuid_str:
+                self._reset_retry()
+            elif reserved_for_other and previous is None:
+                # Allow one extra pre-command admission without preventing
+                # the waiting workload from draining for the reserved pane.
+                self._pre_command_bypass = True
+            self._ready.notify()
+            return True
+
+    def discard_write(self, uuid_str):
+        with self._ready:
+            item = self._jobs.pop(('write', uuid_str), None)
+            if item is not None:
+                self.pending_bytes -= self._source_bytes(item)
+            if self._retry_uuid == uuid_str:
+                self._reset_retry()
+
+    def clear(self, stop=False):
+        with self._ready:
+            self._jobs.clear()
+            self.pending_bytes = 0
+            self._reset_retry()
+            self._retry_scheduled = False
+            if stop:
+                self._put(('stop',))
+                self._ready.notify()
 
 
 def _monotonic():
@@ -503,6 +629,9 @@ class ScrollbackCache(Borg):
     _reenable_id = 0
     _config = None
     _seq = None
+    _deletes = None
+    _epoch = None
+    _intent_lock = None
     _io_lock = None
     _snap_at = None
     _snap_pending = None
@@ -542,14 +671,17 @@ class ScrollbackCache(Borg):
         if self._config is None:
             self._config = Config()
         if self._seq is None:
-            # uuid -> generation of the newest write/delete intent; the worker
-            # drops queued writes that a later sync write/delete superseded.
+            # uuid -> unique token for the newest asynchronous write.
             self._seq = {}
+        if self._deletes is None:
+            self._deletes = {}
+        if self._epoch is None:
+            self._epoch = object()
+        if self._intent_lock is None:
+            self._intent_lock = threading.Lock()
         if self._io_lock is None:
-            # Serialises seq-check+write in the worker against sync writes
-            # and deletes on the main thread (closes check-then-write race).
-            # m18: re-entrant so _bump can always take it, even when the
-            # caller already holds it (Lock.locked() can't tell the owner).
+            # Serializes disk operations with synchronous saves. Admission
+            # only uses the short-lived intent lock, never the disk lock.
             self._io_lock = threading.RLock()
 
     # ---- config helpers ----
@@ -647,9 +779,10 @@ class ScrollbackCache(Borg):
         self._disabled_by_error = False
         self._fail_count = 0
         if not self._started:
-            self._queue = queue.Queue()
+            self._queue = _WriteQueue()
             self._worker = threading.Thread(
-                target=self._worker_loop, name='scrollback-writer', daemon=True)
+                target=self._worker_loop, args=(self._queue, True),
+                name='scrollback-writer', daemon=True)
             self._worker.start()
             self._started = True
         self._arm_timer()
@@ -663,23 +796,37 @@ class ScrollbackCache(Borg):
         """Stop timer and worker. Does not flush — finalize does that first."""
         self._enabled = False
         self._cancel_reenable()
+        self._cancel_pending()
         if self._timer_id:
             try:
                 GLib.source_remove(self._timer_id)
             except Exception:
                 pass
             self._timer_id = 0
-        if self._queue is not None:
-            try:
-                self._queue.put(('stop',))
-            except Exception:
-                pass
+        q = self._queue
+        if q is not None:
+            q.put(('stop',))
         worker = self._worker
         if worker is not None and worker.is_alive():
             worker.join(join_timeout)
+        with self._intent_lock:
+            # A stalled worker can finish staging after stop() returns. Its
+            # final publication and callbacks must see the intent invalidated.
+            self._dirty.update(self._seq)
+            for uuid_str in self._seq:
+                self._last_hash.pop(uuid_str, None)
+            self._reset_jobs(q, stop=True)
         self._worker = None
         self._started = False
         self._queue = None
+
+    def _reset_jobs(self, q, stop=False):
+        """Invalidate current work while holding the intent lock."""
+        self._epoch = object()
+        self._seq.clear()
+        self._deletes.clear()
+        if q is not None:
+            q.clear(stop=stop)
 
     def reconfigure(self):
         """React to preference changes: enable/disable cache."""
@@ -745,7 +892,7 @@ class ScrollbackCache(Borg):
             return False
         self._snap_at[uuid_str] = now
         self._snap_tokens[uuid_str] = tokens - 1.0
-        self._flush_uuid(terminal, uuid_str, sync=False)
+        self._flush_uuid(terminal, uuid_str, pre_command=True)
         return True
 
     def _defer_snapshot(self, terminal, uuid_str, wait):
@@ -822,7 +969,7 @@ class ScrollbackCache(Borg):
             except Exception as ex:
                 dbg('flush_all term failed: %s' % ex)
 
-    def _flush_uuid(self, terminal, uuid_str, sync=False):
+    def _flush_uuid(self, terminal, uuid_str, sync=False, pre_command=False):
         if _sm_safe_keep(uuid_str):
             dbg('skip flush %s: safe-mode restore keeps old cache' % uuid_str)
             self._dirty.discard(uuid_str)
@@ -860,6 +1007,9 @@ class ScrollbackCache(Borg):
             dbg('defer flush %s: alternate screen active' % uuid_str)
             self._dirty.add(uuid_str)
             return
+        q = self._queue
+        if not sync and (q is None or (not pre_command and q.has_retry())):
+            return
         color = self._color()
         lines, max_kb = self._lines(), self._max_kb()
         src, is_html = read_last_n_lines_raw(vte, lines, color=color)
@@ -871,7 +1021,10 @@ class ScrollbackCache(Borg):
         h = hashlib.sha256(('%d:%d:%d:' % (is_html, lines, max_kb)).encode())
         h.update((src or '').encode('utf-8', 'replace'))
         digest = h.hexdigest()
-        if self._last_hash.get(uuid_str) == digest:
+        with self._intent_lock:
+            unchanged = (self._last_hash.get(uuid_str) == digest and
+                         uuid_str not in self._seq and uuid_str not in self._deletes)
+        if unchanged:
             self._dirty.discard(uuid_str)
             return
         path = self.path_for(uuid_str)
@@ -884,25 +1037,35 @@ class ScrollbackCache(Borg):
                 if not self._dir:
                     self._ensure_dir()
                 with self._io_lock:
-                    self._bump(uuid_str)
+                    with self._intent_lock:
+                        if self._seq.pop(uuid_str, None) is not None:
+                            # A superseded writer may already have changed the
+                            # file while its main-thread completion was pending.
+                            self._last_hash.pop(uuid_str, None)
+                        self._deletes.pop(uuid_str, None)
+                        if q is not None:
+                            q.discard_write(uuid_str)
                     sbt.atomic_write_txt(path, data, mode=0o600)
                     # m19: sync (on-close) writes count toward runtime GC too
-                    self._bytes_since_gc = (self._bytes_since_gc or 0) + len(data)
+                    self._count_written(len(data))
                 self._last_hash[uuid_str] = digest
                 self._fail_count = 0
                 self._dirty.discard(uuid_str)
             except OSError as ex:
                 self._on_write_failed(ex)
         else:
-            if self._queue is None:
-                return
-            # The worker converts/truncates and drops writes superseded by a
-            # newer intent (seq) for the same uuid.
-            with self._io_lock:
-                seq = self._bump(uuid_str)
-            self._queue.put(('write', uuid_str, (src, is_html, lines, max_kb),
-                             digest, seq))
-            self._dirty.discard(uuid_str)
+            # Only register an intent after admission. A rejected terminal
+            # stays dirty and gets first chance at admission on the next tick.
+            seq = object()
+            item = ('write', uuid_str, (src, is_html, lines, max_kb), digest, seq)
+            with self._intent_lock:
+                if q.put_write(item, pre_command=pre_command):
+                    if uuid_str in self._seq:
+                        self._last_hash.pop(uuid_str, None)
+                    self._seq[uuid_str] = seq
+                    self._dirty.discard(uuid_str)
+                else:
+                    self._dirty.add(uuid_str)
 
     def on_terminal_close(self, terminal):
         if not self._enabled:
@@ -953,6 +1116,12 @@ class ScrollbackCache(Borg):
         dirty_list = list(self._dirty)
         if not dirty_list:
             return True
+        q = self._queue
+        retry = q.take_retry() if q is not None else None
+        if q is not None and retry is None and q.has_retry():
+            # Keep the reservation and its one bypass spent across timer
+            # ticks while the writer is still draining existing snapshots.
+            return True
         # Flush the 1-2 dirty terminals that waited longest (least recently
         # visited).  A set's iteration order plus a rotating index could
         # repeatedly pick a continuously-dirty terminal and skip others when
@@ -961,7 +1130,7 @@ class ScrollbackCache(Borg):
         if self._visit is None:
             self._visit = {}
         self._tick = (self._tick or 0) + 1
-        dirty_list.sort(key=lambda u: self._visit.get(u, 0))
+        dirty_list.sort(key=lambda u: (u != retry, self._visit.get(u, 0)))
         # m33: scale with the dirty count so 40+ busy panes are all
         # persisted within ~2 ticks, bounded by a per-tick time budget so a
         # huge flush cannot stall the main loop (LRU order keeps it fair).
@@ -996,19 +1165,20 @@ class ScrollbackCache(Borg):
         if self._last_gc is not None and now - self._last_gc < self.GC_MIN_INTERVAL_S:
             return False
         # m18: read+reset atomically; the worker increments concurrently.
-        with self._io_lock:
+        with self._intent_lock:
             pending = self._bytes_since_gc
             if not pending:
                 return False
             self._bytes_since_gc = 0
+            epoch = self._epoch
         self._last_gc = now
         try:
-            self._queue.put(('gc', frozenset(live or ())))
+            self._queue.put(('gc', frozenset(live or ()), epoch))
         except Exception:
             return False
         return True
 
-    def enforce_total_cap(self, protect=()):
+    def enforce_total_cap(self, protect=(), epoch=None):
         """Prune cache files until total <= scrollback_cache_total_mb.
 
         Only non-live (orphan/closed) files are removed, oldest-first; live
@@ -1052,6 +1222,8 @@ class ScrollbackCache(Borg):
                 # startup cleanup enforces the cap on them.
                 break
             with self._io_lock:
+                if epoch is not None and not self._is_epoch_current(epoch):
+                    break
                 try:
                     os.unlink(os.path.join(self._dir, u + '.txt'))
                 except FileNotFoundError:
@@ -1061,73 +1233,106 @@ class ScrollbackCache(Borg):
                     continue
             total -= size
             removed.append(u)
-            GLib.idle_add(self._on_gc_removed, u)
+            GLib.idle_add(self._on_gc_removed, u, epoch)
         dbg('scrollback gc removed %d file(s)' % len(removed))
         return removed
 
-    def _on_gc_removed(self, uuid_str):
-        self._last_hash.pop(uuid_str, None)
+    def _on_gc_removed(self, uuid_str, epoch=None):
+        if epoch is None or self._is_epoch_current(epoch):
+            self._last_hash.pop(uuid_str, None)
         return False
 
     # ---- worker ----
-    def _worker_loop(self):
-        q = self._queue
+    def _worker_loop(self, q=None, retry_when_drained=False):
+        if q is None:
+            q = self._queue
         while True:
+            item = q.get()
+            if item[0] == 'stop':
+                return
+            with self._intent_lock:
+                epoch = self._epoch
             try:
-                item = q.get()
-            except Exception:
-                break
-            if not item or item[0] == 'stop':
-                break
-            if item[0] in ('write', 'delete') and _sm_display_lost_flag():
-                # m32: drop writes/deletes queued before the display loss.
-                continue
-            failed = None
-            try:
+                if retry_when_drained and q.schedule_retry():
+                    GLib.idle_add(self._retry_after_drain, q,
+                                  priority=GLib.PRIORITY_DEFAULT)
                 if item[0] == 'write':
-                    _, uuid_str, payload, digest, seq = item
-                    failed = (uuid_str, seq)
-                    path = self.path_for(uuid_str)
-                    if not path or self._seq.get(uuid_str) != seq:
-                        failed = None
-                        continue
-                    if isinstance(payload, tuple):
-                        # HTML -> SGR conversion + truncation off the main
-                        # thread (~50ms for 2000 coloured lines).
-                        data = render_cache_text(*payload).encode('utf-8')
-                    else:
-                        data = payload
-                    with self._io_lock:
-                        if self._seq.get(uuid_str) != seq:
-                            failed = None
-                            continue  # superseded by newer sync write / delete
-                        sbt.atomic_write_txt(path, data, mode=0o600)
-                        self._bytes_since_gc = (
-                            self._bytes_since_gc or 0) + len(data)
-                    failed = None
-                    GLib.idle_add(self._on_write_ok, uuid_str, digest, seq)
+                    self._write_job(*item[1:])
                 elif item[0] == 'gc':
-                    _, protect = item
-                    self.enforce_total_cap(protect)
+                    self.enforce_total_cap(*item[1:])
                 elif item[0] == 'delete':
-                    _, uuid_str = item
-                    path = self.path_for(uuid_str)
-                    if path and os.path.isfile(path):
-                        try:
-                            os.unlink(path)
-                        except FileNotFoundError:
-                            pass
+                    self._delete_job(*item[1:])
             except OSError as ex:
-                GLib.idle_add(self._on_write_failed, ex)
-                if failed:
-                    GLib.idle_add(self._restore_dirty, failed[0], failed[1])
+                # Passing the exception would retain its traceback and the
+                # raw snapshot until the main thread handles the callback.
+                GLib.idle_add(self._on_worker_failure, str(ex), epoch)
+                if item[0] == 'write':
+                    GLib.idle_add(self._restore_dirty, item[1], item[4])
             except Exception as ex:
                 dbg('scrollback worker error: %s' % ex)
-                if failed:
-                    GLib.idle_add(self._restore_dirty, failed[0], failed[1])
+                if item[0] == 'write':
+                    GLib.idle_add(self._restore_dirty, item[1], item[4])
+            finally:
+                # Release the snapshot before waiting on the idle queue.
+                del item
+
+    def _retry_after_drain(self, q):
+        if self._queue is q and q.retry_ready():
+            self._on_interval()
+        return False
+
+    def _write_job(self, uuid_str, payload, digest, seq):
+        path = self.path_for(uuid_str)
+        if not path or _sm_display_lost_flag():
+            self._retire_intent(uuid_str, seq)
+            return
+        if not self._is_current(uuid_str, seq):
+            return
+        data = render_cache_text(*payload).encode('utf-8') if isinstance(
+            payload, tuple) else payload
+
+        def publish(temp, dest):
+            with self._io_lock:
+                if _sm_display_lost_flag():
+                    self._retire_intent(uuid_str, seq)
+                    return False
+                if not self._is_current(uuid_str, seq):
+                    return False
+                os.replace(temp, dest)
+                self._count_written(len(data))
+                return True
+
+        if sbt.atomic_write_txt(path, data, mode=0o600, publish=publish):
+            GLib.idle_add(self._on_write_ok, uuid_str, digest, seq)
+
+    def _delete_job(self, uuid_str, seq):
+        try:
+            with self._io_lock:
+                with self._intent_lock:
+                    if self._deletes.get(uuid_str) is not seq:
+                        return
+                    self._deletes.pop(uuid_str)
+                path = self.path_for(uuid_str)
+                if path and not _sm_display_lost_flag():
+                    os.unlink(path)
+        except FileNotFoundError:
+            pass
+
+    def _count_written(self, size):
+        with self._intent_lock:
+            self._bytes_since_gc = (self._bytes_since_gc or 0) + size
+
+    def _is_epoch_current(self, epoch):
+        with self._intent_lock:
+            return self._epoch is epoch
+
+    def _on_worker_failure(self, message, epoch):
+        if self._is_epoch_current(epoch):
+            self._on_write_failed(message)
+        return False
 
     def _on_write_ok(self, uuid_str, digest, seq=None):
-        if seq is not None and self._seq.get(uuid_str) != seq:
+        if seq is not None and not self._retire_intent(uuid_str, seq):
             return False
         self._last_hash[uuid_str] = digest
         self._fail_count = 0
@@ -1135,22 +1340,21 @@ class ScrollbackCache(Borg):
 
     def _restore_dirty(self, uuid_str, seq):
         """Put a failed in-flight write back, unless a newer intent won."""
-        if self._seq.get(uuid_str) != seq:
+        if not self._retire_intent(uuid_str, seq):
             return False
         self._dirty.add(uuid_str)
         return False
 
-    def _bump(self, uuid_str):
-        """Bump the write-intent seq under _io_lock (an RLock, so callers
-        that already hold it -- seq bump + write must be atomic -- re-enter
-        safely, and a different thread holding it makes us wait)."""
-        with self._io_lock:
-            return self._bump_locked(uuid_str)
+    def _is_current(self, uuid_str, seq):
+        with self._intent_lock:
+            return self._seq.get(uuid_str) is seq
 
-    def _bump_locked(self, uuid_str):
-        seq = self._seq.get(uuid_str, 0) + 1
-        self._seq[uuid_str] = seq
-        return seq
+    def _retire_intent(self, uuid_str, seq):
+        with self._intent_lock:
+            if self._seq.get(uuid_str) is not seq:
+                return False
+            self._seq.pop(uuid_str)
+            return True
 
     def _cancel_reenable(self):
         rid = getattr(self, '_reenable_id', 0)
@@ -1303,19 +1507,22 @@ class ScrollbackCache(Borg):
         for d in (self._visit, self._snap_at, self._snap_tokens):
             if d is not None:
                 d.pop(uuid_str, None)
-        with self._io_lock:
-            self._bump(uuid_str)
         path = self.path_for(uuid_str)
         if not path:
             return
-        if self._queue is not None and self._started and self._worker and self._worker.is_alive():
-            try:
-                self._queue.put(('delete', uuid_str))
-                return
-            except Exception:
-                pass
+        q = self._queue
+        with self._intent_lock:
+            self._seq.pop(uuid_str, None)
+            self._deletes.pop(uuid_str, None)
+            if q is not None:
+                q.discard_write(uuid_str)
+                if self._started and self._worker and self._worker.is_alive():
+                    seq = object()
+                    self._deletes[uuid_str] = seq
+                    q.put(('delete', uuid_str, seq))
+                    return
         try:
-            if os.path.isfile(path):
+            with self._io_lock:
                 os.unlink(path)
         except FileNotFoundError:
             pass
@@ -1339,20 +1546,16 @@ class ScrollbackCache(Borg):
         for d in (self._visit, self._snap_at, self._snap_tokens):
             if d is not None:
                 d.clear()
-        # Drain queue if present
-        if self._queue is not None:
-            try:
-                while True:
-                    self._queue.get_nowait()
-            except Exception:
-                pass
-        path = os.path.join(get_cache_dir(), 'scrollback')
-        self._dir = path
-        if os.path.isdir(path):
-            try:
-                shutil.rmtree(path)
-            except OSError as ex:
-                err('clear_all failed: %s' % ex)
+        with self._io_lock:
+            with self._intent_lock:
+                self._reset_jobs(self._queue)
+            path = os.path.join(get_cache_dir(), 'scrollback')
+            self._dir = path
+            if os.path.isdir(path):
+                try:
+                    shutil.rmtree(path)
+                except OSError as ex:
+                    err('clear_all failed: %s' % ex)
 
     def cleanup_startup(self):
         """Owner-only: drop tmp files, TTL, total size, orphans."""

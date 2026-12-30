@@ -24,6 +24,7 @@ def cache(monkeypatch):
     monkeypatch.setattr(c, '_fail_count', 0, raising=False)
     monkeypatch.setattr(c, '_reenable_id', 0, raising=False)
     monkeypatch.setattr(c, '_timer_id', 0, raising=False)
+    monkeypatch.setattr(c, '_queue', None)
     c._dirty = set(); c._visit = {}; c._tick = 0
     flushed = []
     monkeypatch.setattr(c, '_flush_uuid',

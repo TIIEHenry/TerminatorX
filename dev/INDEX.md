@@ -1,5 +1,7 @@
 # 开发入口
 
+开发步骤与归档按[共享流程](../scripts/wiki/workflow.md)执行。项目规则见 [AGENTS.md](../AGENTS.md)，按行为定位实现和测试见[能力地图](../terminatorlib/README.md#能力地图)。
+
 | 什么时候读 | 记录 |
 |---|---|
 | 看现在往哪做 | [路线图](roadmap.md) |

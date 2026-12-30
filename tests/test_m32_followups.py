@@ -1,6 +1,7 @@
 """m32: scrollback timers/worker honour display loss; delete is frozen too."""
-import queue
 import types
+
+import pytest
 
 from terminatorlib import scrollback as sb
 from tests.test_m29_displaylost_cache import (  # noqa: F401
@@ -35,42 +36,32 @@ def test_delete_uuid_skipped_when_display_lost(monkeypatch, tmp_path):
     assert f.read_text() == 'keep'
 
 
-def test_worker_drops_queued_items_after_display_loss(monkeypatch, tmp_path):
+@pytest.mark.parametrize('display_lost', [False, True])
+def test_worker_honours_display_loss_for_writes_and_deletes(monkeypatch, tmp_path,
+                                                            display_lost):
     c = sb.ScrollbackCache()
     sm = types.SimpleNamespace(_display_lost=False)
     monkeypatch.setattr(sb, '_session_manager', lambda: sm)
-    f = tmp_path / 'u1.txt'
-    f.write_text('old')
-    monkeypatch.setattr(c, 'path_for', lambda u: str(f))
-    writes = []
-    monkeypatch.setattr(sb.sbt, 'atomic_write_txt',
-                        lambda p, d, mode=0: writes.append(d))
-    monkeypatch.setattr(sb.GLib, 'idle_add', lambda *a: None)
-    c._seq = {'u1': 1}
-    q = queue.Queue()
-    c._queue = q
-    q.put(('write', 'u1', b'new', 'h', 1))
-    q.put(('delete', 'u1'))
+    write_path, delete_path = tmp_path / 'write', tmp_path / 'delete'
+    write_path.write_text('old write')
+    delete_path.write_text('old delete')
+    monkeypatch.setattr(c, 'path_for', lambda u: str(tmp_path / u))
+    monkeypatch.setattr(c, '_last_hash', {})
+    monkeypatch.setattr(c, '_bytes_since_gc', 0)
+    monkeypatch.setattr(sb.GLib, 'idle_add', lambda fn, *args: fn(*args))
+    write_token, delete_token = object(), object()
+    monkeypatch.setattr(c, '_seq', {'write': write_token})
+    monkeypatch.setattr(c, '_deletes', {'delete': delete_token})
+    q = sb._WriteQueue()
+    q.put_write(('write', 'write', b'new write', 'hash', write_token))
+    q.put(('delete', 'delete', delete_token))
     q.put(('stop',))
-    sm._display_lost = True  # lost after the items were queued
-    c._worker_loop()
-    assert writes == [] and f.read_text() == 'old'
-
-
-def test_worker_still_writes_without_display_loss(monkeypatch, tmp_path):
-    c = sb.ScrollbackCache()
-    monkeypatch.setattr(sb, '_session_manager',
-                        lambda: types.SimpleNamespace(_display_lost=False))
-    monkeypatch.setattr(c, 'path_for', lambda u: str(tmp_path / 'u1.txt'))
-    writes = []
-    monkeypatch.setattr(sb.sbt, 'atomic_write_txt',
-                        lambda p, d, mode=0: writes.append(d))
-    monkeypatch.setattr(sb.GLib, 'idle_add', lambda *a: None)
-    c._seq = {'u1': 1}
-    c._bytes_since_gc = 0
-    q = queue.Queue()
-    c._queue = q
-    q.put(('write', 'u1', b'new', 'h', 1))
-    q.put(('stop',))
-    c._worker_loop()
-    assert writes == [b'new']
+    sm._display_lost = display_lost  # state may change after queuing
+    c._worker_loop(q)
+    assert not c._seq and not c._deletes
+    if display_lost:
+        assert write_path.read_text() == 'old write'
+        assert delete_path.read_text() == 'old delete'
+    else:
+        assert write_path.read_text() == 'new write'
+        assert not delete_path.exists()

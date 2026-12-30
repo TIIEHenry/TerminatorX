@@ -8,7 +8,7 @@
 
 ## 普通启动是一个新窗口，不是上次的布局
 
-先看这次启动是不是普通启动。带了 `-l`、`-e`、`-x`、`--working-directory` 或 `--no-restore` 就不会恢复。配置里 `restore_last_session` 为假也一样。
+先看这次启动是不是普通启动。带了 `-l`、`-e`、`-x`、`--working-directory` 或 `-j` / `--config-json` 就不会恢复。普通启动时，`--restore` 可以覆盖关闭的自动恢复开关，但遇到 `--no-restore` 或「下次启动不恢复」标记仍会跳过。
 
 若上次是正常退出，未锁定的标签不会留下。一个标签都没锁、窗口又是标签列表时，下次就是新窗口，而且不会改用 `[layouts][default]`。完整菜单里的「下次启动不恢复」只作用于下一次普通启动。
 
@@ -52,7 +52,17 @@ tests/run_tests.sh tests/test_altscreen.py -q
 
 ## 关掉终端时没有询问，里面的程序直接没了
 
-默认只在 shell 以外的程序还在跑时询问。`ask_before_closing = never` 时从不询问。`close_confirm_ignore` 里的程序名会被当成不需要询问。确认框只有一条路径，在 `terminatorlib/close_confirm.py`。
+默认只在 shell 以外的程序还在跑时询问。`ask_before_closing = never` 时从不询问。`close_confirm_ignore` 里的程序名会被当成不需要询问。若设为 `always`，只剩空闲 shell 时也应询问。此时检查[容器的关闭确认](../../terminatorlib/README.md#关闭终端前确认运行中的程序)是否接到了进程检查返回的 `None`。
+
+## 反复开关后内存持续增长
+
+在私有 Xvfb 中保留一个窗口和一个 shell，分别重复打开和关闭分屏、标签、查找、右键菜单和首选项。每组回到原布局，等 GTK 处理完空闲回调再比较。先检查[生命周期测试](../../terminatorlib/README.md#关闭后释放资源)里的弱引用、信号次数、文件描述符和后台线程，再看预热后多批操作的常驻内存走势。第一次打开首选项会加载字体和控件，仅凭关闭后 RSS 没有回到启动值无法判定泄漏。
+
+只有大量输出时才增长，先核对配置里的无限回滚，再区分 VTE 历史、等待转换的快照和磁盘文件。检查写入积压时，固定一个 UUID 连续提交多份快照，确认只保留最新一份等待写入的内容。关闭窗格后等异步删除和主循环回调完成，再核对 UUID 记录。详见[回滚缓存](../design/architecture.md#回滚缓存)。
+
+颜色导出有两条路径。VTE 0.68 使用单元格属性，带有 `get_text_range_format` 的版本使用 HTML。两条路径分别用[颜色回放测试](../../tests/test_scrollback_color.py)验证。用临时构建的另一版 VTE 复测时，只给测试进程设置 `GI_TYPELIB_PATH` 和 `LD_LIBRARY_PATH`，分别指向同一次构建中 `Vte-2.91.typelib` 和 `libvte-2.91.so.0` 所在的目录。先核对实际加载的版本和方法，再看哪条用例因版本跳过。
+
+自行构建 VTE 0.72.4 时保留 GnuTLS。关闭它会在新终端里插入一条警告，改变光标所在行，导致按行定位的回滚测试读到警告文字。
 
 ## 验证修复
 

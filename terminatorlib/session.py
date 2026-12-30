@@ -308,7 +308,7 @@ def launch_is_plain(got_lock, options):
     """True when this process may load the last session.
 
     The lock is held, no layout was named, and the launch did not pass a
-    command, ``--working-directory`` or ``--configjson``. ``--no-restore``
+    command, ``--working-directory`` or ``--config-json``. ``--no-restore``
     is not decided here.
     """
     return bool(
@@ -323,8 +323,9 @@ def launch_is_plain(got_lock, options):
 def launch_wants_restore(restore_last_session, options, got_lock, skip_once):
     """Whether this launch should read session.json.
 
-    A false ``restore_last_session`` or ``--no-restore`` skips the read.
-    Neither flag stops the lock holder from writing the session later.
+    ``--restore`` overrides only the configuration switch. A plain launch
+    is still required and both ``--no-restore`` and the one-shot skip win.
+    Skipping the read leaves the lock holder free to save the session.
     """
     return bool(
         (restore_last_session or getattr(options, 'restore', False))

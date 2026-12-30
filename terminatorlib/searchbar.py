@@ -54,14 +54,27 @@ class Searchbar(GObject.GObject):
         if self.dialog is not None:
             self.dialog.hide()
 
+    def destroy(self):
+        """Release Find with its pane, even when its parent window survives."""
+        self._closing = True
+        self.terminal = self.vte = None
+        if self.dialog is not None:
+            self.dialog.destroy()
+            self.dialog = None
+
+    def sync_parent(self, terminal, _previous=None):
+        """Keep a live Find dialog with its pane as tabs change windows."""
+        if self.dialog is None:
+            return
+        parent = terminal.get_toplevel()
+        self.dialog.set_transient_for(parent if isinstance(parent, Gtk.Window) else None)
+
     def start_search(self):
         """Present the Find dialog for this terminal."""
         if self.vte is None:
             self.vte = self.terminal.vte
         self._ensure_dialog()
-        parent = self.terminal.get_toplevel()
-        if isinstance(parent, Gtk.Window):
-            self.dialog.set_transient_for(parent)
+        self.sync_parent(self.terminal)
         text = self.entry.get_text()
         if text:
             self._last = text
@@ -87,7 +100,8 @@ class Searchbar(GObject.GObject):
         if self.dialog is not None:
             return
         dialog = Gtk.Dialog(title=_('Find'), use_header_bar=True)
-        dialog.set_destroy_with_parent(True)
+        # Terminal.close owns the dialog. A previous window can be
+        # destroyed while this pane is being moved to another one.
         dialog.set_modal(False)
         dialog.set_resizable(False)
         dialog.set_default_size(380, -1)

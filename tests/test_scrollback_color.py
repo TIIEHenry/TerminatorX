@@ -1,4 +1,4 @@
-# 验收：TX-03.1。
+# 验收：TX-03.1、TX-14.4。
 """M14: scrollback cache keeps colours (VTE HTML export -> SGR -> feed)."""
 
 from __future__ import print_function
@@ -90,6 +90,22 @@ def test_line_truncation_keeps_lines_self_contained():
 
 
 # ---- VTE round trip --------------------------------------------------
+
+def test_legacy_export_closes_saved_stderr_when_redirect_fails(monkeypatch):
+    from types import SimpleNamespace
+    from terminatorlib import scrollback as sb
+
+    def no_descriptor(*_args):
+        raise OSError('descriptor limit reached')
+
+    closed = []
+    monkeypatch.setattr(sb, 'os', SimpleNamespace(
+        dup=lambda fd: 20, devnull='/dev/null', O_WRONLY=1, open=no_descriptor,
+        dup2=lambda *args: None, close=closed.append))
+    vte = SimpleNamespace(get_text_range=lambda *args: ('text', []))
+    assert sb.legacy_get_text_range(vte, 0, 0, 1, 0) == ('text', [])
+    assert closed == [20]
+
 
 def _vte():
     gi = pytest.importorskip('gi')
@@ -344,9 +360,8 @@ def test_async_flush_converts_on_worker(tmp_path, monkeypatch):
     monkeypatch.setattr(sbt, 'html_to_sgr', spy)
     path = str(tmp_path / 'u.txt')
     monkeypatch.setattr(c, 'path_for', lambda u: path)
-    monkeypatch.setattr(sb.GLib, 'idle_add', lambda *a, **k: 0)
-    import queue
-    c._queue = queue.Queue()
+    monkeypatch.setattr(sb.GLib, 'idle_add', lambda fn, *args: fn(*args))
+    c._queue = sb._WriteQueue()
 
     class T(object):
         vte = object()
@@ -360,10 +375,6 @@ def test_async_flush_converts_on_worker(tmp_path, monkeypatch):
     with open(path) as fh:
         assert fh.read() == '\x1b[38;2;255;0;0mr\x1b[0m\nok'
     # unchanged source -> skipped on the main thread via the source hash
-    c._queue = queue.Queue()
     c._flush_uuid(T(), 'u', sync=False)
-    digest = c._queue.get_nowait()[3]
-    c._last_hash['u'] = digest
-    c._flush_uuid(T(), 'u', sync=False)
-    assert c._queue.empty() and seen == [False]
+    assert c._queue.qsize() == 0 and seen == [False]
     Borg._Borg__shared_state.pop('ScrollbackCache', None)

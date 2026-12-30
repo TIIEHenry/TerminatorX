@@ -99,8 +99,12 @@ class Terminator(Borg):
         self.connect_signals()
 
     def connect_signals(self):
-        """Connect all the gtk signals"""
-        self.gtk_settings=Gtk.Settings().get_default()
+        """Keep one GTK subscription in the shared Borg state."""
+        if self.gtk_settings is not None:
+            return
+        self.gtk_settings = Gtk.Settings.get_default()
+        if self.gtk_settings is None:
+            return
         self.gtk_settings.connect('notify::gtk-theme-name', self.on_gtk_theme_name_notify)
         self.cur_gtk_theme_name = self.gtk_settings.get_property('gtk-theme-name')
 
@@ -129,8 +133,10 @@ class Terminator(Borg):
 
     def deregister_window(self, window):
         """de-register a window widget"""
+        from .plugin import PluginRegistry
         dbg('de-registering %s:%s' % (id(window), type(window)))
         if window in self.windows:
+            PluginRegistry().detach_window(window)
             self.windows.remove(window)
         else:
             err('%s is not in registered window list' % window)
@@ -174,6 +180,8 @@ class Terminator(Borg):
         dbg('de-registering %s:%s' %
                 (id(terminal), type(terminal)))
         self.terminals.remove(terminal)
+        if self.last_focused_term is terminal:
+            self.last_focused_term = None
         try:
             from .session import try_mark_dirty
             try_mark_dirty('deregister_terminal')

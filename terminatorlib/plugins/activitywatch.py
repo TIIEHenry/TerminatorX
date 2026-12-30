@@ -41,6 +41,7 @@ class ActivityWatch(plugin.MenuItem):
 
     def __init__(self):
         plugin.MenuItem.__init__(self)
+        self._unloaded = False
         if not self.watches:
             self.watches = {}
         if not self.last_notifies:
@@ -63,12 +64,19 @@ class ActivityWatch(plugin.MenuItem):
 
     def watch(self, _widget, terminal):
         """Watch a terminal"""
+        if self._unloaded or terminal in self.watches:
+            return
         vte = terminal.get_vte()
+        if vte is None:
+            return
         self.watches[terminal] = vte.connect('contents-changed', 
                                              self.notify, terminal)
 
     def unwatch(self, _widget, terminal):
         """Stop watching a terminal (no-op if it is not watched)"""
+        last_notifies = getattr(self, 'last_notifies', None)
+        if last_notifies is not None:
+            last_notifies.pop(terminal, None)
         handler = self.watches.pop(terminal, None)
         if handler is None:
             return
@@ -76,6 +84,14 @@ class ActivityWatch(plugin.MenuItem):
             terminal.get_vte().disconnect(handler)
         except Exception as ex:
             dbg('activitywatch unwatch disconnect: %s' % ex)
+
+    def detach_terminal(self, terminal):
+        self.unwatch(None, terminal)
+
+    def unload(self):
+        self._unloaded = True
+        for terminal in list(self.watches.keys() | self.last_notifies.keys()):
+            self.detach_terminal(terminal)
 
     def notify(self, _vte, terminal):
         """Notify that a terminal did something"""
@@ -111,6 +127,7 @@ class InactivityWatch(plugin.MenuItem):
 
     def __init__(self):
         plugin.MenuItem.__init__(self)
+        self._unloaded = False
         if not self.watches:
             self.watches = {}
         if not self.last_activities:
@@ -133,15 +150,26 @@ class InactivityWatch(plugin.MenuItem):
 
     def watch(self, _widget, terminal):
         """Watch a terminal"""
+        if self._unloaded or terminal in self.watches:
+            return
         vte = terminal.get_vte()
-        self.watches[terminal] = vte.connect('contents-changed',
-                                             self.reset_timer, terminal)
-        timeout_id = GLib.timeout_add(watch_interval, self.check_times, terminal)
+        if vte is None:
+            return
+        handler = vte.connect('contents-changed', self.reset_timer, terminal)
+        try:
+            timeout_id = GLib.timeout_add(watch_interval, self.check_times, terminal)
+        except Exception:
+            vte.disconnect(handler)
+            raise
+        self.watches[terminal] = handler
         self.timers[terminal] = timeout_id
         dbg('timer %s added for %s' %(timeout_id, terminal))
 
     def unwatch(self, _vte, terminal):
         """Unwatch a terminal (no-op if it is not watched)"""
+        last_activities = getattr(self, 'last_activities', None)
+        if last_activities is not None:
+            last_activities.pop(terminal, None)
         handler = self.watches.pop(terminal, None)
         timeout_id = self.timers.pop(terminal, None)
         if handler is not None:
@@ -151,6 +179,15 @@ class InactivityWatch(plugin.MenuItem):
                 dbg('inactivitywatch unwatch disconnect: %s' % ex)
         if timeout_id:
             GLib.source_remove(timeout_id)
+
+    def detach_terminal(self, terminal):
+        self.unwatch(None, terminal)
+
+    def unload(self):
+        self._unloaded = True
+        for terminal in list(self.watches.keys() | self.timers.keys() |
+                             self.last_activities.keys()):
+            self.detach_terminal(terminal)
 
     def reset_timer(self, _vte, terminal):
         """Reset the last-changed time for a terminal"""

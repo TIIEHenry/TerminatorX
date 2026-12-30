@@ -1,14 +1,18 @@
 #!/usr/bin/env python3
 """Small, dependency-free checks for a repository's Markdown wiki.
 
-Supported Markdown: inline/reference links, images, ATX headings, explicit HTML
-anchors, and standalone @path imports in AGENTS.md / CLAUDE.md. This is not a
-Markdown renderer or a proof of the prose's correctness.
+Supported Markdown: inline/reference links, images, ATX headings and an ID written
+at their end as {#id}, explicit HTML anchors, standalone @path imports in
+AGENTS.md / CLAUDE.md, and project-relative @path[#anchor] references on 依据： / Basis:
+lines. This is not a Markdown renderer or a proof of the prose's correctness.
 """
 
 from __future__ import annotations
 
 import argparse
+import bisect
+import ctypes
+import errno
 import difflib
 import fnmatch
 import hashlib
@@ -22,6 +26,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unicodedata
 from dataclasses import asdict, dataclass
@@ -33,19 +38,41 @@ VERSION = "0.1.0"
 DEFAULT_CONFIG = "docs/wiki.json"
 DEFAULT_EXCLUDES = {".git", ".venv", "venv", "node_modules", "__pycache__"}
 REGULAR_FILE_MODES = {"100644", "100755"}
+SYMLINK_MODE = "120000"
+MARKDOWN_SUFFIXES = (".md", ".markdown")
 ROOT_ROLES = {"knowledge", "process", "archive"}
 PAGE_ROLES = ROOT_ROLES | {"entry", "redirect", "reference", "guide", "generated"}
 DEFAULT_DECISION_PATTERNS = ["docs/decisions/*", "*/docs/decisions/*"]
 REVIEW_TRAILER = "Docs-Reviewed"
 HISTORY_SCAN_LIMIT = 2000
-HOOK_MARKERS = {"pre-commit": "check --staged", "commit-msg": "remind --staged"}
+# The "since" value of a watch group whose documents exist but were never committed.
+UNCOMMITTED_DOCS = "uncommitted docs"
+# days_since_commit walks at most this many commits back from HEAD looking for a
+# substantial change to a plan or inbox item (B3). Plans change hands and get touched
+# mechanically far less often than watched code, so a short window keeps the cost low.
+STALE_SCAN_LIMIT = 30
+# Git runs pre-merge-commit, not pre-commit, when a merge without conflicts creates the
+# merge commit itself (Git 2.24 or later).
+HOOK_MARKERS = {"pre-commit": "check --staged", "pre-merge-commit": "check --staged", "commit-msg": "remind --staged"}
 CONFIG_FIELDS = frozenset({
     "version", "project_name", "roots", "archive_root", "modules", "entrypoints", "pages",
-    "exclude", "orphan_ignore", "status_values", "requirements", "verification", "reconcile",
-    "reviews", "dir_budgets", "baseline", "generated_index", "archive_index", "verify", "remind",
+    "exclude", "orphan_ignore", "status_values", "status_frontmatter", "adopted_at", "requirements", "verification", "reconcile",
+    "reviews", "dir_budgets", "baseline", "generated_index", "archive_index", "verify", "remind", "repos",
+    "size_limits", "product_map", "capability_map",
+})
+DEFAULT_PAGE_CHARS = 100000
+DEFAULT_PROCESS_PAGE_CHARS = 30000
+DEFAULT_ERROR_PAGE_CHARS = 250000
+DEFAULT_LINE_CHARS = 10000
+DEFAULT_AGENTS_STACK_CHARS = 15000
+REMIND_GROUP_LIMIT = 3
+REMIND_PLAN_LIMIT = 5
+REMIND_WATCH_LIMIT = 5
+SIZE_LIMIT_FIELDS = frozenset({
+    "page_chars", "process_page_chars", "error_page_chars", "line_chars", "agents_stack_chars", "ignore",
 })
 REMIND_FIELDS = frozenset({
-    "watch", "threshold", "block_at", "ask_user", "decisions", "plans", "inbox", "plan_stale_days",
+    "watch", "threshold", "block_at", "ask_user", "decisions", "plans", "proposals", "inbox", "plan_stale_days", "plan_idle_days",
 })
 WATCH_FIELDS = frozenset({"name", "code", "docs"})
 
@@ -85,6 +112,8 @@ class Snapshot:
     """Read one namespace; index reads use captured blob IDs, never the worktree."""
 
     def __init__(self, root: Path, staged: bool = False):
+        self._blob_reader: subprocess.Popen | None = None
+        self._blob_lock = threading.Lock()
         self.root = root.resolve()
         self.staged = staged
         self.cache: dict[str, bytes] = {}
@@ -92,8 +121,12 @@ class Snapshot:
         self.repository = self.root
         self.identifier = "working-tree"
         self._workspace_files: set[str] | None = None
+        self._ignored: tuple[set[str], set[str]] | bool | None = None
+        self._submodules: set[str] | None = None
         self._index_files: set[str] = set()
         self._directories: set[str] | None = None
+        self._directory_links: set[str] = set()
+        self._symlinks: dict[str, bool] = {}
         self.head_oid: str | None = None
         self.head_entries: dict[str, tuple[str, str]] = {}
         self.head_cache: dict[str, bytes] = {}
@@ -148,15 +181,103 @@ class Snapshot:
                         self.head_entries[name[len(prefix):]] = (mode, oid)
             self.added_files = self._index_files - prior_files
 
+    def git_ignored(self) -> tuple[set[str], set[str]] | None:
+        """Untracked paths that Git ignores under the root, as (files, directories).
+
+        None when the root is not inside a Git work tree, Git is unavailable, or the
+        root itself is ignored; the working-tree walk then reads every file.
+        """
+        if self._ignored is None:
+            try:
+                result = subprocess.run(
+                    ["git", "-C", str(self.root), "ls-files", "-z", "--others", "--ignored",
+                     "--exclude-standard", "--directory"],
+                    capture_output=True, check=False,
+                )
+            except OSError:
+                self._ignored = False
+                return None
+            if result.returncode:
+                self._ignored = False
+                return None
+            files: set[str] = set()
+            directories: set[str] = set()
+            for raw in result.stdout.split(b"\0"):
+                if not raw:
+                    continue
+                name = raw.decode("utf-8", "surrogateescape")
+                if name in ("./", "."):
+                    self._ignored = False
+                    return None
+                if name.endswith("/"):
+                    directories.add(name.rstrip("/"))
+                else:
+                    files.add(name)
+            self._ignored = (files, directories)
+        return self._ignored or None
+
+    def submodule_paths(self) -> set[str]:
+        """Paths under the root that Git records as submodules (mode 160000)."""
+        if self._submodules is None:
+            found: set[str] = set()
+            if self.staged:
+                found = {name for name, (mode, _) in self.entries.items() if mode == "160000"}
+            else:
+                try:
+                    result = subprocess.run(["git", "-C", str(self.root), "ls-files", "--stage", "-z"],
+                                            capture_output=True, check=False)
+                except OSError:
+                    result = None
+                if result is not None and result.returncode == 0:
+                    for item in result.stdout.split(b"\0"):
+                        meta, _, name = item.partition(b"\t")
+                        if meta.split()[:1] == [b"160000"]:
+                            found.add(name.decode("utf-8", "surrogateescape"))
+            self._submodules = found
+        return self._submodules
+
+    def submodule_checked_out(self, path: str) -> bool:
+        """A submodule counts as checked out when its working tree has its own .git entry.
+
+        A staged check reads only the index, which records the submodule's commit but not
+        its files, so a submodule is never readable there.
+        """
+        return not self.staged and (self.root / path / ".git").exists()
+
+    def unreadable_submodule(self, path: str) -> str | None:
+        """The submodule that holds path, when it is not checked out; None otherwise."""
+        for sub in self.submodule_paths():
+            if path != sub and under(path, sub) and not self.submodule_checked_out(sub):
+                return sub
+        return None
+
+    def ignore_source(self) -> str:
+        if self.staged:
+            return "index"
+        return "git-ignored-skipped" if self.git_ignored() is not None else "not-applied"
+
     def files(self) -> set[str]:
         if self.staged:
             return self._index_files
         if self._workspace_files is None:
+            ignored_files, ignored_dirs = self.git_ignored() or (set(), set())
             paths: set[str] = set()
             for directory, dirs, files in os.walk(self.root, followlinks=False):
-                dirs[:] = sorted(d for d in dirs if d not in DEFAULT_EXCLUDES)
+                base = Path(directory).relative_to(self.root).as_posix()
+                prefix = "" if base == "." else base + "/"
+                dirs[:] = sorted(
+                    d for d in dirs if d not in DEFAULT_EXCLUDES and prefix + d not in ignored_dirs
+                )
+                # Git lists a directory symlink as a leaf. os.walk lists it in dirs
+                # but never enters it. Count its parents without following the link.
+                for name in dirs:
+                    if prefix + name not in ignored_files:
+                        # Keep real parents even when their only child is a gitlink.
+                        # os.walk does not emit such parents in the file list.
+                        self._directory_links.add(prefix + name)
                 for name in files:
-                    paths.add((Path(directory) / name).relative_to(self.root).as_posix())
+                    if prefix + name not in ignored_files:
+                        paths.add(prefix + name)
             self._workspace_files = paths
         return self._workspace_files
 
@@ -167,7 +288,8 @@ class Snapshot:
             return True
         if self._directories is None:
             self._directories = {
-                parent.as_posix() for name in files for parent in PurePosixPath(name).parents
+                parent.as_posix() for entries in (files, self._directory_links)
+                for name in entries for parent in PurePosixPath(name).parents
             }
         return path in self._directories
 
@@ -175,6 +297,85 @@ class Snapshot:
         if self.staged:
             return path in self.entries and self.entries[path][0] in REGULAR_FILE_MODES
         return path in self.files() and (self.root / path).is_file()
+
+    def has_local_path(self, path: str) -> bool:
+        """Walk the original path so '..' cannot hide a symlink or a submodule."""
+        if path.startswith("/") or "\\" in path or "\x00" in path:
+            return False
+        current = ""
+        for part in path.split("/"):
+            if current in self.files():
+                return False  # A file cannot be an intermediate directory.
+            if part in ("", "."):
+                continue
+            if part == "..":
+                if not current:
+                    return False
+                current = posixpath.dirname(current)
+                continue
+            current = posixpath.join(current, part)
+            if current in self.submodule_paths() or not self.exists(current) or self.is_symlink(current):
+                return False
+        return bool(current) and (current not in self.files() or self.is_file(current))
+
+    def is_symlink(self, path: str) -> bool:
+        """Whether the snapshot holds a symbolic link at exactly this path."""
+        if path not in self._symlinks:
+            self._symlinks[path] = (self.entries.get(path, ("", ""))[0] == SYMLINK_MODE if self.staged
+                                    else (self.root / path).is_symlink())
+        return self._symlinks[path]
+
+    def symlink_above(self, path: str) -> str | None:
+        """The symbolic link that `path` lies behind, or None.
+
+        Git records only where a link points. Neither mode reads files through a link to a
+        directory: the index has a single entry for it, and the working-tree walk does not
+        follow it.
+        """
+        parts = PurePosixPath(path).parts
+        for count in range(1, len(parts)):
+            candidate = "/".join(parts[:count])
+            if self.is_symlink(candidate):
+                return candidate
+        return None
+
+    def symlink_hint(self, path: str) -> str:
+        """What to do about a symbolic link that could not be read; empty for any other path.
+
+        Kept apart from the error text: a baseline identifies an unreadable document by that
+        text, so advice must not become part of it.
+        """
+        if not self.is_symlink(path):
+            return ""
+        detail = "; a staged check reads regular files from the Git index only" if self.staged else ""
+        return (f". The path is a symbolic link{detail}. If its content is maintained elsewhere, list the path under "
+                "exclude in the configuration; otherwise replace the link with a regular file.")
+
+    def behind_symlink_hint(self, path: str) -> str:
+        """Explain a missing link target that lies behind a symbolic link; empty otherwise."""
+        link = self.symlink_above(path)
+        if link is None:
+            return ""
+        return (f" The path lies behind the symbolic link {link}, which the check does not follow. If that content is "
+                f"maintained elsewhere, list {link}/** under exclude; links into it are then counted as not checked.")
+
+    def ignored_hint(self, path: str) -> str:
+        """Explain a missing link target that is present here but ignored by Git; empty otherwise.
+
+        Only a working-tree check can tell. A staged check never reads the working tree and
+        reports the same finding without this sentence.
+        """
+        ignored = None if self.staged else self.git_ignored()
+        if ignored is None:
+            return ""
+        files, directories = ignored
+        parts = PurePosixPath(path).parts
+        if path not in files and not any("/".join(parts[:count]) in directories for count in range(1, len(parts) + 1)):
+            return ""
+        if not os.path.lexists(self.root / path):
+            return ""
+        return (" It exists in this working tree, but Git ignores it, so other clones do not have it. To keep links into "
+                "a local-only directory, list that directory under exclude; they are then counted as not checked.")
 
     def read(self, path: str) -> bytes:
         path = relative_path(path)
@@ -186,7 +387,7 @@ class Snapshot:
             mode, oid = self.entries[path]
             if mode not in REGULAR_FILE_MODES:
                 raise WikiError(f"Unsupported index file mode {mode}: {path}")
-            data = run_git(self.repository, "cat-file", "blob", oid)
+            data = self._blob(oid)
         else:
             target = self.root / path
             try:
@@ -213,9 +414,64 @@ class Snapshot:
             return self.head_cache[path]
         if path not in self.head_entries:
             return b""
-        data = run_git(self.repository, "cat-file", "blob", self.head_entries[path][1])
+        data = self._blob(self.head_entries[path][1])
         self.head_cache[path] = data
         return data
+
+    def _blob(self, oid: str) -> bytes:
+        """Read one captured blob through a single `git cat-file --batch` process.
+
+        A staged run reads every registered document, and starting Git once per file took
+        most of the time on large repositories. An answer the batch reader cannot use is
+        read again with a separate `git cat-file blob`, which also reports the failure.
+        """
+        with self._blob_lock:
+            data = self._batch_blob(oid)
+        return data if data is not None else run_git(self.repository, "cat-file", "blob", oid)
+
+    def _batch_blob(self, oid: str) -> bytes | None:
+        name = oid.encode("ascii")
+        try:
+            if self._blob_reader is None:
+                self._blob_reader = subprocess.Popen(
+                    ["git", "-C", str(self.repository), "cat-file", "--batch"],
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            reader = self._blob_reader
+            reader.stdin.write(name + b"\n")
+            reader.stdin.flush()
+            header = reader.stdout.readline().split()
+            if len(header) == 3 and header[0] == name and header[1] == b"blob":
+                size = int(header[2])
+                data = reader.stdout.read(size)
+                if len(data) == size and reader.stdout.read(1) == b"\n":
+                    return data
+        except (OSError, ValueError):
+            pass
+        # The stream can no longer be trusted to be at an object boundary.
+        self.close()
+        return None
+
+    def close(self) -> None:
+        """Stop the batch reader. A later read starts a new one."""
+        reader, self._blob_reader = self._blob_reader, None
+        if reader is None:
+            return
+        for stream in (reader.stdin, reader.stdout):
+            try:
+                stream.close()
+            except OSError:
+                pass
+        try:
+            reader.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            reader.kill()
+            reader.wait()
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
 
 
 @dataclass(frozen=True)
@@ -238,12 +494,24 @@ class Finding:
 KEYWORDS = {
     "status": ("状态", "Status"),
     "owner": ("负责", "Owner"),
+    "reason": ("原因", "Reason"),
     "verified": ("核对", "Verified"),
     "review_by": ("复核期限", "Review by"),
     "acceptance_check": ("验收核对", "Acceptance check"),
     "manual": ("人工验证", "manual"),
     "evidence": ("证据", "Evidence"),
+    "basis": ("依据", "Basis"),
     "covers_requirements": ("覆盖需求", "Requirements"),
+    "map_entry": ("入口", "Entry"),
+    "map_action": ("操作", "Action"),
+    "map_visible_result": ("可见结果", "Visible result"),
+    "map_requirements": ("需求", "Requirements"),
+    "capability_id": ("能力编号", "Capability ID"),
+    "capability_use_when": ("适用场景", "Use when"),
+    "capability_implementation": ("复用入口", "Implementation"),
+    "capability_boundary": ("职责边界", "Boundary"),
+    "capability_decision": ("相关决策", "Decision"),
+    "capability_verify": ("验证命令", "Verify"),
     "covers_findings": ("覆盖问题", "Covers"),
     "author": ("作者", "Author"),
     "check_table": ("核对", "Verification"),
@@ -270,6 +538,7 @@ DEFAULT_STATUS_VALUES = {
 }
 STATUS_LINE = re.compile(rf"^(?:{kw('status')})\s*[:：]\s*([^\s。.,，;；]+)", re.I)
 DEFAULT_PLAN_PATTERNS = ["dev/plans/*", "dev/reviews/*/README.md", "dev/reviews/*/plan-*.md"]
+DEFAULT_PROPOSAL_PATTERNS = ["dev/proposals/*"]
 DEFAULT_REVIEW_PATTERNS = ["dev/reviews/*/README.md"]
 # One file per inbox item, inside a type directory; dev/inbox/README.md is the inbox's own entry.
 DEFAULT_INBOX_PATTERNS = ["dev/inbox/*/*.md"]
@@ -283,6 +552,30 @@ VERDICTS = {
 }
 DEFAULT_REQUIREMENT_ID = r"[A-Z][A-Z0-9]*-\d+"
 MANUAL_MARK = re.compile(rf"[（(]\s*(?:{kw('manual')})\s*[）)]", re.I)
+BASIS_LINE = re.compile(
+    rf"^ {{0,3}}(?:(?:[-*+]|\d+[.)])\s+)?"
+    rf"(?:(?P<emph>\*\*|__)(?:{kw('basis')})(?:(?P=emph)\s*[:：]|\s*[:：](?P=emph)?)"
+    rf"|(?:{kw('basis')})\s*[:：])",
+    re.I,
+)
+BASIS_REF = re.compile(r"(?:^|[\s:：、,，;；(（])@([^\s、,，;；。()（）<>\[\]]+)")
+
+
+def _strip_basis_punct(value: str) -> str:
+    """Strip trailing sentence punctuation while preserving '.' and '..' path segments."""
+    while value and value[-1] in ".:：":
+        if value[-1] == "." and (value in {".", ".."} or value.endswith(("/.", "/.."))):
+            break
+        value = value[:-1]
+    return value
+
+
+def strip_basis_trailing_punct(raw_target: str, open_emph: str | None = None) -> str:
+    """Strip sentence punctuation outside or inside a closing bold delimiter."""
+    cleaned = _strip_basis_punct(raw_target)
+    if open_emph and cleaned.endswith(open_emph):
+        cleaned = _strip_basis_punct(cleaned[:-len(open_emph)])
+    return cleaned
 
 
 def requirement_patterns(id_pattern: str) -> dict[str, re.Pattern]:
@@ -386,15 +679,40 @@ FINDING_HEADING = re.compile(r"^##\s+([A-Za-z][A-Za-z0-9]*-\d+[a-z]?)(?=\s|$)")
 FINDING_ID = re.compile(r"(?<![A-Za-z0-9-])([A-Za-z][A-Za-z0-9]*-\d+[a-z]?)(?![A-Za-z0-9-])")
 
 
-def status_line(text: str) -> str | None:
-    """Return the first non-blank line after the level-one title when it is a status line."""
+def status_line_index(text: str) -> int | None:
+    """Return the status line's index, following the shared Markdown parsing rules."""
     lines = without_code(text, inline=False).splitlines()
     for index, line in enumerate(lines):
         if re.match(r"^#\s+\S", line):
-            for following in lines[index + 1:]:
-                if following.strip():
-                    return following.strip() if STATUS_LINE.match(following.strip()) else None
+            for i in range(index + 1, len(lines)):
+                if lines[i].strip():
+                    return i if STATUS_LINE.match(lines[i].strip()) else None
             return None
+    return None
+
+
+def status_line(text: str) -> str | None:
+    """Return the first non-blank line after the level-one title when it is a status line."""
+    index = status_line_index(text)
+    return text.splitlines()[index].strip() if index is not None else None
+
+
+def frontmatter_value(text: str, field: str) -> str | None:
+    """Return a top-level scalar from YAML frontmatter that opens on the first line, or None."""
+    lines = text.lstrip("\ufeff").splitlines()
+    if not lines or lines[0].strip() != "---":
+        return None
+    for line in lines[1:]:
+        if line.strip() in ("---", "..."):
+            return None
+        match = re.match(rf"^{re.escape(field)}\s*:\s*(.*?)\s*$", line)
+        if match:
+            value = match.group(1)
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+                value = value[1:-1].strip()
+            else:
+                value = re.sub(r"\s+#.*$", "", value)
+            return value or None
     return None
 
 
@@ -414,17 +732,154 @@ def status_owner(text: str) -> str | None:
     return match.group(1).rstrip(".") if match else None
 
 
+REASON = re.compile(rf"[\s。.,，;；](?:{kw('reason')})\s*[:：]", re.I)
+# Keep periods in version numbers, hostnames and prose. A following field is not a reason.
+REASON_END = re.compile(rf"。|[.;；,，]\s*(?=\w+\s*[:：](?!//))|(?<!\S)(?:{kw('owner')})\s*[:：]", re.I)
+
+
+def status_reason(text: str) -> str | None:
+    """Return the reason written on the status line, e.g. '状态：阻塞。原因：等待接口评审。'."""
+    line = status_line(text)
+    if not line:
+        return None
+    line = without_code(line)
+    match = REASON.search(line)
+    if not match:
+        return None
+    end = REASON_END.search(line, match.end())
+    value = line[match.end():end.start()] if end else line[match.end():]
+    if not re.search(r"[^\s.，,；;]", value):
+        return None
+    return value.strip().strip(".，,；;").strip()
+
+
+class RepoView:
+    """A registered neighbouring repository, read only to resolve the targets of links.
+
+    A workspace check reads its working tree, which is editing feedback. A staged check reads
+    the commit its HEAD pointed to when the check started, so the result can be reproduced.
+    """
+
+    def __init__(self, root: Path, name: str, path: str, staged: bool):
+        self.name, self.path, self.staged = name, path, staged
+        self.directory = (root / path).resolve()
+        self.links_checked = 0
+        self.links_unchecked = 0
+        self._status: str | None = None
+        self._head: str | None = None
+        self._entries: dict[str, tuple[str, str] | None] = {}
+        self._listing: dict[str, set[str]] = {}
+
+    def _git(self, *args: str) -> subprocess.CompletedProcess | None:
+        try:
+            return subprocess.run(["git", "-C", str(self.directory), *args], capture_output=True, check=False)
+        except OSError:
+            return None
+
+    def status(self) -> str:
+        """checked-out, not-checked-out (missing or empty), or no-git-head (staged only)."""
+        if self._status is None:
+            try:
+                present = self.directory.is_dir() and any(self.directory.iterdir())
+            except OSError:
+                present = False
+            head = self._git("rev-parse", "--verify", "-q", "HEAD") if present else None
+            if head is not None and head.returncode == 0:
+                self._head = head.stdout.decode("ascii").strip()
+            if not present:
+                self._status = "not-checked-out"
+            elif self.staged and self._head is None:
+                self._status = "no-git-head"
+            else:
+                self._status = "checked-out"
+        return self._status
+
+    def _entry(self, rel: str) -> tuple[str, str] | None:
+        if rel not in self._entries:
+            found = None
+            result = self._git("ls-tree", "-z", self._head or "HEAD", "--", rel)
+            if result is not None and result.returncode == 0:
+                for item in result.stdout.split(b"\0"):
+                    meta, _, name = item.partition(b"\t")
+                    if item and name.decode("utf-8", "surrogateescape") == rel:
+                        mode, _kind, oid = meta.decode("ascii").split()
+                        found = (mode, oid)
+            self._entries[rel] = found
+        return self._entries[rel]
+
+    def _contained(self, target: Path) -> bool:
+        real = os.path.realpath(target)
+        base = str(self.directory)
+        return real == base or real.startswith(base + os.sep)
+
+    def exists(self, rel: str) -> bool:
+        """Exact-case existence of a file or directory; a symlink that leaves the repository does not count."""
+        if rel == "":
+            return True
+        if self.staged:
+            return self._entry(rel) is not None
+        parent = self.directory
+        for part in PurePosixPath(rel).parts:
+            names = self._listing.get(str(parent))
+            if names is None:
+                try:
+                    names = set(os.listdir(parent))
+                except OSError:
+                    return False
+                self._listing[str(parent)] = names
+            if part not in names:
+                return False
+            parent = parent / part
+        return self._contained(parent)
+
+    def is_file(self, rel: str) -> bool:
+        if self.staged:
+            entry = self._entry(rel)
+            return entry is not None and entry[0] in REGULAR_FILE_MODES
+        return rel != "" and (self.directory / rel).is_file()
+
+    def text(self, rel: str) -> str:
+        if self.staged:
+            entry = self._entry(rel)
+            if entry is None or entry[0] not in REGULAR_FILE_MODES:
+                raise WikiError(f"Not a regular file in {self.name} at HEAD: {rel}")
+            data = self._git("cat-file", "blob", entry[1])
+            if data is None or data.returncode:
+                raise WikiError(f"Cannot read {rel} from {self.name} at HEAD")
+            raw = data.stdout
+        else:
+            target = self.directory / rel
+            if not self._contained(target):
+                raise WikiError(f"File resolves outside the repository {self.name}: {rel}")
+            try:
+                raw = target.read_bytes()
+            except OSError as exc:
+                raise WikiError(f"Cannot read {rel} in {self.name}: {exc.strerror}") from exc
+        try:
+            return raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise WikiError(f"File is not UTF-8: {rel} in {self.name}") from exc
+
+    def describe(self) -> dict:
+        return {"name": self.name, "path": self.path, "status": self.status(),
+                "read": "git-head" if self.staged else "working-tree",
+                "head": self._head[:12] if self._head else None,
+                "links_checked": self.links_checked, "links_unchecked": self.links_unchecked}
+
+
 @dataclass(frozen=True)
 class Link:
     target: str
     line: int
     kind: str = "markdown"
     defined_at: int | None = None  # Line of a reference definition, where the target text is written.
+    span: tuple[int, int] | None = None  # Exact (start, end) target offsets in text, when recorded by parser.
 
 
 class Wiki:
     def __init__(self, snapshot: Snapshot, config_path: str = DEFAULT_CONFIG):
         self.snapshot = snapshot
+        self._adoption_commits: set[str] | None = None
         self.config_path = relative_path(config_path)
         raw = snapshot.read(self.config_path)
         self.config_hash = digest(raw)
@@ -444,6 +899,8 @@ class Wiki:
         self.excludes = self.config.get("exclude", [])
         if not isinstance(self.excludes, list) or not all(isinstance(x, str) for x in self.excludes):
             raise WikiError("exclude must be an array of path patterns")
+        self._excluded_cache: dict[str, bool] = {}
+        self._documents: list[str] | None = None
         seen_roots: set[str] = set()
         for root in self.roots:
             root["path"] = relative_path(root.get("path"))
@@ -497,17 +954,21 @@ class Wiki:
         self.status_values = {**DEFAULT_STATUS_VALUES, **{k.lower(): v for k, v in extra.items()}}
         self.decision_patterns = (self.remind or {}).get("decisions", DEFAULT_DECISION_PATTERNS)
         self.plan_patterns = (self.remind or {}).get("plans", DEFAULT_PLAN_PATTERNS)
+        self.proposal_patterns = (self.remind or {}).get("proposals", DEFAULT_PROPOSAL_PATTERNS)
+        self.inbox_patterns = (self.remind or {}).get("inbox", DEFAULT_INBOX_PATTERNS)
         self.baseline_path = self.config.get("baseline")
         if self.baseline_path is not None:
             self.baseline_path = relative_path(self.baseline_path)
             if not self.baseline_path.endswith(".json"):
                 raise WikiError("baseline must be a JSON path")
         self._status_cache: dict[str, tuple[str | None, str | None]] = {}
+        self._status_types: dict[str, str | None] = {}
         self.review_patterns = self._patterns(self.config.get("reviews", DEFAULT_REVIEW_PATTERNS), "reviews")
         budgets = self.config.get("dir_budgets", {})
         if not isinstance(budgets, dict) or not all(isinstance(k, str) and k and type(v) is int and v > 0 for k, v in budgets.items()):
             raise WikiError("dir_budgets must map directory patterns to positive integers")
         self.dir_budgets = budgets
+        self.size_limits = self._size_limits_config(self.config.get("size_limits"))
         raw_verification = self.config.get("verification", {})
         if not isinstance(raw_verification, dict) or set(raw_verification) - {"review_by_required", "human_required"}:
             raise WikiError("verification may only contain review_by_required and human_required")
@@ -516,30 +977,20 @@ class Wiki:
             "human_required": self._patterns(raw_verification.get("human_required", []), "verification.human_required"),
         }
         self._verify_cache: dict[str, dict] = {}
-        raw_requirements = self.config.get("requirements")
-        if raw_requirements is None:
-            self.requirements = None
-        elif not isinstance(raw_requirements, dict):
-            raise WikiError("requirements must be an object")
-        else:
-            unknown = sorted(set(raw_requirements) - {"files", "tests", "id_pattern"})
-            if unknown:
-                raise WikiError("requirements has unknown fields: " + ", ".join(unknown))
-            id_pattern = raw_requirements.get("id_pattern", DEFAULT_REQUIREMENT_ID)
-            if not isinstance(id_pattern, str) or not id_pattern.strip():
-                raise WikiError("requirements.id_pattern must be a non-empty regular expression string")
-            try:
-                patterns = requirement_patterns(id_pattern)
-            except re.error as exc:
-                raise WikiError(f"requirements.id_pattern is not a valid regular expression: {exc}") from exc
-            if re.fullmatch(f"(?:{id_pattern})", ""):
-                raise WikiError("requirements.id_pattern must not match an empty string")
-            self.requirements = {
-                "files": self._patterns(raw_requirements.get("files"), "requirements.files", required=True),
-                "tests": self._patterns(raw_requirements.get("tests", DEFAULT_REQUIREMENT_TESTS), "requirements.tests"),
-                "id_pattern": id_pattern,
-                "patterns": patterns,
-            }
+        self.requirements_coverage: list[dict] = []
+        self.requirement_groups = self._requirements_config(self.config.get("requirements"))
+        self.product_map_files = self._map_files("product_map")
+        self.capability_map_files = self._map_files("capability_map")
+        field = self.config.get("status_frontmatter")
+        if field is not None and (not isinstance(field, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]*", field)):
+            raise WikiError("status_frontmatter must be the name of one frontmatter field, e.g. \"status\"")
+        self.status_frontmatter = field
+        self._frontmatter_status: dict[str, str | None] = {}
+        adopted = self.config.get("adopted_at")
+        if adopted is not None and (not isinstance(adopted, str) or not adopted.strip() or adopted.startswith("-")):
+            raise WikiError("adopted_at must name the commit where the project adopted these rules, e.g. a commit ID")
+        self.adopted_at = adopted
+        self._legacy: tuple[str, set[str]] | None = None
         self.archive_index = self.config.get("archive_index")
         if self.archive_index is not None:
             self.archive_index = relative_path(self.archive_index)
@@ -548,6 +999,160 @@ class Wiki:
         self.verify = self._verify_config(self.config.get("verify"))
         self.orphan_ignore = self._patterns(self.config.get("orphan_ignore", []), "orphan_ignore")
         self.reconcile = self._reconcile_config(self.config.get("reconcile", []))
+        self.repo_views = self._repos_config(self.config.get("repos"))
+        self.require_repos = False
+        self.submodule_unchecked: dict[str, int] = {}
+        # Filled by check(): documents it could not read, with the reported reason, and links
+        # into excluded paths that no file of the snapshot lies under, counted per path.
+        self.unreadable: dict[str, str] = {}
+        self.excluded_links: dict[str, int] = {}
+        self._unregistered: tuple[set[str], list[str]] | None = None
+
+    def _repos_config(self, raw: object) -> list[RepoView]:
+        if raw is None:
+            return []
+        if not isinstance(raw, list) or not raw or not all(isinstance(x, dict) for x in raw):
+            raise WikiError("repos must be a non-empty array of objects with a name and a path")
+        views: list[RepoView] = []
+        for item in raw:
+            name, path = item.get("name"), item.get("path")
+            if set(item) - {"name", "path"}:
+                raise WikiError(f"repos[{name}] has unknown fields: " + ", ".join(sorted(set(item) - {"name", "path"})))
+            if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9._-]+", name) or any(v.name == name for v in views):
+                raise WikiError("Each repos entry needs a unique name made of letters, digits, '.', '_' or '-'")
+            if not isinstance(path, str) or not path or "\\" in path or path.startswith("/"):
+                raise WikiError(f"repos[{name}].path must be a relative POSIX path such as ../OtherRepo")
+            normal = posixpath.normpath(path)
+            if not normal.startswith("../"):
+                raise WikiError(f"repos[{name}].path must point outside the project root, like ../OtherRepo; "
+                                "submodules inside the root need no entry")
+            view = RepoView(self.snapshot.root, name, normal, self.snapshot.staged)
+            if view.directory == self.snapshot.root or self.snapshot.root in view.directory.parents:
+                raise WikiError(f"repos[{name}].path resolves inside the project root")
+            for other in views:
+                if normal == other.path or normal.startswith(other.path + "/") or other.path.startswith(normal + "/"):
+                    raise WikiError(f"repos[{name}] and repos[{other.name}] overlap; list each repository once")
+            views.append(view)
+        return views
+
+    def repo_for(self, external: str) -> tuple[RepoView, str] | None:
+        """The registered repository holding a normalised path that leaves the root, and the path inside it."""
+        for view in self.repo_views:
+            if external == view.path:
+                return view, ""
+            if external.startswith(view.path + "/"):
+                return view, external[len(view.path) + 1:]
+        return None
+
+    def unregistered_docs(self) -> set[str]:
+        """Directories named docs that hold Markdown outside every registered root, module and page."""
+        if self._unregistered is None:
+            found: set[str] = set()
+            for path in self.snapshot.files():
+                # The suffix test is cheap and most files are not Markdown; ask about exclusion last.
+                if not path.lower().endswith((".md", ".markdown")) or self.excluded(path):
+                    continue
+                parts = PurePosixPath(path).parts
+                for index, part in enumerate(parts[:-1]):
+                    if part == "docs" and not self.registered(path):
+                        found.add("/".join(parts[:index + 1]))
+            others = sorted(
+                p for p in self.snapshot.files()
+                if p.lower().endswith((".md", ".markdown")) and not self.excluded(p) and not self.registered(p)
+                and not any(under(p, d) for d in found)
+            )
+            self._unregistered = (found, others)
+        return self._unregistered[0]
+
+    def unregistered_markdown(self) -> list[str]:
+        """Markdown files that no root, module, page or entry point covers, so `check` does not read them."""
+        self.unregistered_docs()
+        return self._unregistered[1]
+
+    def legacy(self) -> tuple[str, set[str]] | None:
+        """(commit ID, files under the root at that commit) for adopted_at, or None when it is not set.
+
+        Paths that already existed when the project adopted the rules are legacy: rules that
+        would otherwise force rewriting old pages apply only to files added later.
+        """
+        if self.adopted_at is None:
+            return None
+        if self._legacy is None:
+            result = subprocess.run(["git", "-C", str(self.snapshot.root), "rev-parse", "--verify", "-q", f"{self.adopted_at}^{{commit}}"],
+                                    capture_output=True, check=False)
+            if result.returncode:
+                raise WikiError(f"adopted_at '{self.adopted_at}' is not a commit in this Git repository; legacy files cannot be told apart")
+            commit = result.stdout.decode("ascii").strip()
+            names = run_git(self.snapshot.root, "ls-tree", "-r", "--name-only", "-z", commit)
+            self._legacy = (commit, {n.decode("utf-8", "surrogateescape") for n in names.split(b"\0") if n})
+        return self._legacy
+
+    def is_legacy(self, path: str) -> bool:
+        legacy = self.legacy()
+        return legacy is not None and path in legacy[1]
+
+    def _requirements_config(self, raw: object) -> list[dict]:
+        """One object is a single ID space; an array gives each named group its own ID space."""
+        if raw is None:
+            return []
+        if isinstance(raw, dict):
+            items, label = [raw], lambda _: "requirements"
+        elif isinstance(raw, list) and raw and all(isinstance(x, dict) for x in raw):
+            items, label = raw, lambda item: f"requirements[{item.get('name')}]"
+        else:
+            raise WikiError("requirements must be an object, or a non-empty array of objects with a name each")
+        groups: list[dict] = []
+        names: set[str] = set()
+        for item in items:
+            where = label(item)
+            unknown = sorted(set(item) - {"name", "files", "tests", "id_pattern", "docs"})
+            if unknown:
+                raise WikiError(f"{where} has unknown fields: " + ", ".join(unknown))
+            name = item.get("name")
+            if isinstance(raw, list):
+                if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9._-]+", name) or name in names:
+                    raise WikiError("Each requirements group needs a unique name made of letters, digits, '.', '_' or '-'")
+                names.add(name)
+            elif name is not None and (not isinstance(name, str) or not name):
+                raise WikiError("requirements.name must be a non-empty string")
+            id_pattern = item.get("id_pattern", DEFAULT_REQUIREMENT_ID)
+            if not isinstance(id_pattern, str) or not id_pattern.strip():
+                raise WikiError(f"{where}.id_pattern must be a non-empty regular expression string")
+            try:
+                patterns = requirement_patterns(id_pattern)
+            except re.error as exc:
+                raise WikiError(f"{where}.id_pattern is not a valid regular expression: {exc}") from exc
+            if re.fullmatch(f"(?:{id_pattern})", ""):
+                raise WikiError(f"{where}.id_pattern must not match an empty string")
+            groups.append({
+                "name": name,
+                "files": self._patterns(item.get("files"), f"{where}.files", required=True),
+                "tests": self._patterns(item.get("tests", DEFAULT_REQUIREMENT_TESTS), f"{where}.tests"),
+                "docs": self._patterns(item.get("docs", []), f"{where}.docs"),
+                "id_pattern": id_pattern,
+                "patterns": patterns,
+            })
+        return groups
+
+    def is_requirement_file(self, path: str) -> bool:
+        return any(matches(path, group["files"]) for group in self.requirement_groups)
+
+    def _map_files(self, name: str) -> list[str]:
+        if name not in self.config:
+            return []
+        raw = self.config[name]
+        if not isinstance(raw, dict) or set(raw) != {"files"}:
+            raise WikiError(f"{name} needs exactly a files list")
+        if name == "product_map" and not self.requirement_groups:
+            raise WikiError("product_map needs a configured requirements section")
+        files = self._patterns(raw["files"], f"{name}.files", required=True)
+        paths = [relative_path(path) for path in files]
+        if len(set(paths)) != len(paths) or any(
+            not path.lower().endswith((".md", ".markdown")) or re.search(r"[*?\[\]\x00]|^[a-zA-Z]:", path)
+            for path in paths
+        ):
+            raise WikiError(f"{name}.files must list distinct relative Markdown paths without wildcards")
+        return paths
 
     def _verify_config(self, raw: object) -> dict | None:
         if raw is None:
@@ -560,7 +1165,7 @@ class Wiki:
         names: set[str] = set()
         for command in commands:
             name = command.get("name")
-            fields = {"name", "run", "cwd", "env", "timeout", "summary_lines", "summary_from"}
+            fields = {"name", "run", "cwd", "env", "timeout", "summary_lines", "summary_from", "kind"}
             if set(command) - fields:
                 raise WikiError(f"verify.commands[{name}] has unknown fields: " + ", ".join(sorted(set(command) - fields)))
             if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9._-]+", name) or name in names:
@@ -583,6 +1188,9 @@ class Wiki:
             command["summary_from"] = command.get("summary_from", "end")
             if command["summary_from"] not in {"start", "end"}:
                 raise WikiError(f"verify.commands[{name}].summary_from must be 'start' or 'end'")
+            kind = command.get("kind")
+            if kind is not None and kind not in {"test", "check", "build"}:
+                raise WikiError(f"verify.commands[{name}].kind must be 'test', 'check' or 'build'")
         return {"commands": commands, "files": self._patterns(raw.get("files", []), "verify.files")}
 
     def _reconcile_config(self, raw: object) -> list[dict]:
@@ -614,14 +1222,29 @@ class Wiki:
         return raw
 
     def status(self, path: str) -> tuple[str | None, str | None]:
-        """Return (raw value, class) from the page's status line; class is None when unrecognised."""
+        """Return (raw value, class); class is None when unrecognised.
+
+        The status line wins. Only when the project registers status_frontmatter and the
+        page has no status line does the frontmatter field supply the value.
+        """
         if path not in self._status_cache:
             try:
-                raw = status_value(self.snapshot.text(path))
+                text = self.snapshot.text(path)
             except WikiError:
-                raw = None
+                text = ""
+            raw = status_value(text)
+            front = frontmatter_value(text, self.status_frontmatter) if self.status_frontmatter else None
+            self._frontmatter_status[path] = front
+            if raw is None:
+                raw = front
             self._status_cache[path] = (raw, self.status_values.get(raw.lower()) if raw else None)
         return self._status_cache[path]
+
+    def frontmatter_status(self, path: str) -> tuple[str | None, str | None]:
+        """(raw value, class) of the registered frontmatter field, read alongside status()."""
+        self.status(path)
+        front = self._frontmatter_status.get(path)
+        return front, self.status_values.get(front.lower()) if front else None
 
     def verification_of(self, path: str) -> dict:
         if path not in self._verify_cache:
@@ -631,11 +1254,28 @@ class Wiki:
                 self._verify_cache[path] = verification_header("")
         return self._verify_cache[path]
 
+    def status_type(self, path: str) -> str | None:
+        """Resolve overlapping path patterns once for checks, tracing and reminders."""
+        if path not in self._status_types:
+            readme = posixpath.basename(path).lower() == "readme.md"
+            if matches(path, self.decision_patterns):
+                document_type = "decision"
+            elif not readme and matches(path, self.inbox_patterns):
+                document_type = "inbox"
+            elif matches(path, self.plan_patterns):
+                document_type = "plan"
+            elif not readme and matches(path, self.proposal_patterns):
+                document_type = "proposal"
+            else:
+                document_type = None
+            self._status_types[path] = document_type
+        return self._status_types[path]
+
     def is_decision(self, path: str) -> bool:
-        return matches(path, self.decision_patterns)
+        return self.status_type(path) == "decision"
 
     def is_plan(self, path: str) -> bool:
-        return matches(path, self.plan_patterns)
+        return self.status_type(path) == "plan"
 
     def is_entry(self, path: str) -> bool:
         return path in self.entrypoints or self.page_map.get(path, {}).get("role") == "entry"
@@ -645,6 +1285,40 @@ class Wiki:
         if not isinstance(value, list) or not all(isinstance(x, str) and x for x in value) or (required and not value):
             raise WikiError(f"{name} must be {'a non-empty' if required else 'an'} array of path patterns")
         return value
+
+    def _size_limits_config(self, raw: object) -> dict:
+        """Thresholds for page/line size checks and stacked AGENTS.md; omitted fields use defaults."""
+        if raw is None:
+            return {
+                "page_chars": DEFAULT_PAGE_CHARS,
+                "process_page_chars": DEFAULT_PROCESS_PAGE_CHARS,
+                "error_page_chars": DEFAULT_ERROR_PAGE_CHARS,
+                "line_chars": DEFAULT_LINE_CHARS,
+                "agents_stack_chars": DEFAULT_AGENTS_STACK_CHARS,
+                "ignore": [],
+            }
+        if not isinstance(raw, dict) or set(raw) - SIZE_LIMIT_FIELDS:
+            raise WikiError(
+                "size_limits may only contain page_chars, process_page_chars, error_page_chars, "
+                "line_chars, agents_stack_chars and ignore"
+            )
+        int_keys = ("page_chars", "process_page_chars", "error_page_chars", "line_chars", "agents_stack_chars")
+        for key in int_keys:
+            if key in raw and (type(raw[key]) is not int or raw[key] < 1):
+                raise WikiError(f"size_limits.{key} must be a positive integer")
+        page_chars = raw.get("page_chars", DEFAULT_PAGE_CHARS)
+        process_page_chars = raw.get("process_page_chars", min(DEFAULT_PROCESS_PAGE_CHARS, page_chars))
+        error_page_chars = raw.get("error_page_chars", max(DEFAULT_ERROR_PAGE_CHARS, page_chars, process_page_chars))
+        if error_page_chars < page_chars or error_page_chars < process_page_chars:
+            raise WikiError("size_limits.error_page_chars must be >= page_chars and process_page_chars")
+        return {
+            "page_chars": page_chars,
+            "process_page_chars": process_page_chars,
+            "error_page_chars": error_page_chars,
+            "line_chars": raw.get("line_chars", DEFAULT_LINE_CHARS),
+            "agents_stack_chars": raw.get("agents_stack_chars", DEFAULT_AGENTS_STACK_CHARS),
+            "ignore": self._patterns(raw.get("ignore", []), "size_limits.ignore"),
+        }
 
     def _remind_config(self, raw: object) -> dict | None:
         if raw is None:
@@ -688,8 +1362,10 @@ class Wiki:
             "ask_user": self._patterns(raw.get("ask_user", []), "remind.ask_user"),
             "decisions": self._patterns(raw.get("decisions", DEFAULT_DECISION_PATTERNS), "remind.decisions"),
             "plans": self._patterns(raw.get("plans", DEFAULT_PLAN_PATTERNS), "remind.plans"),
+            "proposals": self._patterns(raw.get("proposals", DEFAULT_PROPOSAL_PATTERNS), "remind.proposals"),
             "inbox": self._patterns(raw.get("inbox", DEFAULT_INBOX_PATTERNS), "remind.inbox"),
             "plan_stale_days": self._positive(raw.get("plan_stale_days", 14), "remind.plan_stale_days"),
+            "plan_idle_days": self._positive(raw.get("plan_idle_days", 60), "remind.plan_idle_days"),
         }
 
     @staticmethod
@@ -713,14 +1389,20 @@ class Wiki:
         return [relative_path(p) for p in paths]
 
     def excluded(self, path: str) -> bool:
-        if any(part in DEFAULT_EXCLUDES for part in PurePosixPath(path).parts):
-            return True
-        return any(
-            fnmatch.fnmatchcase(path, pattern)
-            or fnmatch.fnmatchcase(path + "/", pattern)
-            or (pattern.endswith("/**") and path == pattern[:-3])
-            for pattern in self.excludes
-        )
+        # Several checks ask about the same paths and the patterns do not change after
+        # loading, so each answer is worked out once.
+        cached = self._excluded_cache.get(path)
+        if cached is None:
+            cached = self._excluded_cache[path] = (
+                any(part in DEFAULT_EXCLUDES for part in PurePosixPath(path).parts)
+                or any(
+                    fnmatch.fnmatchcase(path, pattern)
+                    or fnmatch.fnmatchcase(path + "/", pattern)
+                    or (pattern.endswith("/**") and path == pattern[:-3])
+                    for pattern in self.excludes
+                )
+            )
+        return cached
 
     def root_role(self, path: str) -> str | None:
         matching = [r for r in self.roots if under(path, r["path"])]
@@ -749,10 +1431,42 @@ class Wiki:
         )
 
     def documents(self) -> list[str]:
-        return sorted(
-            p for p in self.snapshot.files()
-            if p.lower().endswith((".md", ".markdown")) and not self.excluded(p) and self.registered(p)
-        )
+        """Registered Markdown documents of the snapshot, sorted. Listed once: a snapshot does not change.
+
+        After check() has found documents it cannot read, they are left out: each already has
+        its own finding, and no other rule can judge a page whose text is unavailable.
+        """
+        if self._documents is None:
+            self._documents = sorted(
+                p for p in self.snapshot.files()
+                if p.lower().endswith((".md", ".markdown")) and not self.excluded(p) and self.registered(p)
+            )
+        if self.unreadable:
+            return [p for p in self._documents if p not in self.unreadable]
+        return list(self._documents)
+
+    def excluded_outside_snapshot(self, path: str) -> str | None:
+        """The excluded path that holds `path` when the snapshot has no file under it; else None.
+
+        A project excludes, for example, a local checkout or build output that Git does not
+        track, or a symbolic link to content kept elsewhere. Whether a link into it resolves
+        cannot be read from any snapshot, which differs from a target that is missing from a
+        directory the snapshot does contain.
+        """
+        parts = PurePosixPath(path).parts
+        topmost = True
+        for count in range(1, len(parts) + 1):
+            candidate = "/".join(parts[:count])
+            if not self.excluded(candidate):
+                continue
+            # A symbolic link is one entry of the snapshot, yet nothing at or behind it can be read.
+            if self.snapshot.is_symlink(candidate):
+                return candidate
+            if topmost:
+                if not self.snapshot.exists(candidate):
+                    return candidate
+                topmost = False
+        return None
 
     def archive_roots(self) -> list[str]:
         return [r["path"] for r in self.roots if r["role"] == "archive"]
@@ -779,21 +1493,107 @@ class Wiki:
         return [p for p in self.archive_roots() if p != primary]
 
 
+_LIST_ITEM_PREFIX = re.compile(r"^( *)(?!(?:\*[ \t]*){3,}$|(?:-[ \t]*){3,}$)(?:[-*+]|\d+[.)])( +)")
+
+
+def _mask_inline_code(text: str) -> str:
+    """Mask single-line and multiline inline code spans (within a paragraph), preserving offsets and newlines."""
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        if text[i] != "`":
+            out.append(text[i])
+            i += 1
+            continue
+        run_end = i
+        while run_end < n and text[run_end] == "`":
+            run_end += 1
+        ticks = run_end - i
+        j = run_end
+        close_end = -1
+        while j < n:
+            if text[j] == "\n":
+                k = j + 1
+                while k < n and text[k] in " \t\r":
+                    k += 1
+                if k < n and text[k] == "\n":
+                    break
+                j += 1
+                continue
+            if text[j] == "`":
+                c_end = j
+                while c_end < n and text[c_end] == "`":
+                    c_end += 1
+                if c_end - j == ticks:
+                    close_end = c_end
+                    break
+                j = c_end
+                continue
+            j += 1
+        if close_end != -1:
+            out.append("".join(ch if ch in "\r\n" else " " for ch in text[i:close_end]))
+            i = close_end
+        else:
+            out.append(text[i:run_end])
+            i = run_end
+    return "".join(out)
+
+
 def without_code(text: str, inline: bool = True) -> str:
     output: list[str] = []
-    fence: str | None = None
+    fence: tuple[str, int, int] | None = None  # (marker, max_close_indent, container_indent)
+    list_indents: list[int] = []
+    paragraph_open = False
     for line in text.splitlines(keepends=True):
-        match = re.match(r"^ {0,3}(`{3,}|~{3,})", line)
-        if match and fence is None:
-            fence = match.group(1)
-            output.append("\n" if line.endswith("\n") else "")
-        elif fence is not None:
-            if match and match.group(1)[0] == fence[0] and len(match.group(1)) >= len(fence):
+        body = line.rstrip("\r\n")
+        eol = line[len(body):]
+        stripped = body.strip()
+        indent = len(body) - len(body.lstrip(" "))
+        if fence is not None:
+            marker, max_indent, container_indent = fence
+            if stripped and container_indent and indent < container_indent:
                 fence = None
-            output.append("\n" if line.endswith("\n") else "")
-        else:
-            output.append(re.sub(r"(`+)(.+?)\1", lambda m: " " * len(m.group()), line) if inline else line)
-    return "".join(output)
+            else:
+                if re.match(rf"^ {{0,{max_indent}}}{re.escape(marker[0])}{{{len(marker)},}}\s*$", body):
+                    fence = None
+                output.append(" " * len(body) + eol)
+                continue
+        if not stripped:
+            output.append(line)
+            paragraph_open = False
+            continue
+        while list_indents and indent < list_indents[-1]:
+            list_indents.pop()
+        cur_indent = list_indents[-1] if list_indents else 0
+        max_open = cur_indent + 3
+        direct = re.match(rf"^ {{0,{max_open}}}(`{{3,}}|~{{3,}})(.*)$", body)
+        if direct and not (direct.group(1)[0] == "`" and "`" in direct.group(2)):
+            fence = (direct.group(1), max_open, cur_indent)
+            output.append(" " * len(body) + eol)
+            continue
+        item = _LIST_ITEM_PREFIX.match(body)
+        if item and not list_indents and paragraph_open:
+            ordered = re.match(r"^ *(\d+)[.)](?: +|$)", body)
+            if ordered and int(ordered[1]) != 1:
+                item = None
+        if item and len(item.group(1)) <= max_open:
+            item_indent = item.end()
+            rest = body[item_indent:]
+            if not rest.strip():
+                output.append(line)
+                paragraph_open = True
+                continue
+            list_indents.append(item_indent)
+            item_fence = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", rest)
+            if item_fence and not (item_fence.group(1)[0] == "`" and "`" in item_fence.group(2)):
+                fence = (item_fence.group(1), item_indent + 3, item_indent)
+                output.append(" " * len(body) + eol)
+                continue
+        output.append(line)
+        paragraph_open = True
+    masked = "".join(output)
+    return _mask_inline_code(masked) if inline else masked
 
 
 def target_part(raw: str) -> str:
@@ -805,7 +1605,60 @@ def target_part(raw: str) -> str:
     return re.sub(r"\\([()\[\] ])", r"\1", match.group(1)) if match else ""
 
 
+_INLINE_TITLE = re.compile(
+    r'''\s+(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\((?:\\.|[^()\\])*\))\s*\)'''
+)
+
+
+def _inline_link_end(text: str, opening: int, *, strict: bool) -> int | None:
+    """Find the outer ')'. Structured fields must consume the whole destination and optional title."""
+    cursor = opening + 1
+    while cursor < len(text) and text[cursor].isspace():
+        cursor += 1
+    if cursor < len(text) and text[cursor] == "<":
+        end = text.find(">", cursor + 1)
+        if end < 0:
+            return None
+        cursor = end + 1
+        if strict and cursor < len(text) and not text[cursor].isspace() and text[cursor] != ")":
+            return None
+    depth = 0
+    while cursor < len(text):
+        char = text[cursor]
+        if char == "\\":
+            cursor += 2
+            continue
+        if char == ")" and not depth:
+            return cursor + 1
+        if char.isspace() and not depth:
+            title = _INLINE_TITLE.match(text, cursor)
+            if title and "\n\n" not in text[cursor:title.end()].replace("\r\n", "\n"):
+                return title.end()
+            while cursor < len(text) and text[cursor].isspace():
+                cursor += 1
+            if strict:
+                return cursor + 1 if text.startswith(")", cursor) else None
+            continue
+        if strict and char.isspace():
+            return None
+        depth += (char == "(") - (char == ")")
+        cursor += 1
+    return None
+
+
+_LINK_CACHE: dict[tuple[str, str], tuple[Link, ...]] = {}
+
+
 def markdown_links(text: str, path: str) -> list[Link]:
+    """Links in one document. Several checks read the same page, so each text is parsed once."""
+    key = (path, hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest())
+    if key not in _LINK_CACHE:
+        _LINK_CACHE[key] = tuple(_parse_links(text, path))
+    return list(_LINK_CACHE[key])
+
+
+def _parse_links(text: str, path: str, target_spans: list[tuple[int, int]] | None = None,
+                 inline_spans: list[tuple[int, int, str]] | None = None, *, strict_inline: bool = False) -> list[Link]:
     clean = without_code(text)
     definitions: dict[str, str] = {}
     defined_at: dict[str, int] = {}
@@ -813,12 +1666,18 @@ def markdown_links(text: str, path: str) -> list[Link]:
     def_key = lambda value: " ".join(value.lower().split())
     for number, line in enumerate(lines):
         match = re.match(r"^ {0,3}\[([^\]]+)\]:\s*(.+)", line)
-        if match:
+        # A footnote definition ([^name]: note) is not a reference link. Registering it
+        # would make the first word of the note a link target.
+        if match and not match.group(1).startswith("^"):
             definitions[def_key(match.group(1))] = target_part(match.group(2))
             defined_at[def_key(match.group(1))] = number + 1
-            lines[number] = "\n" if line.endswith("\n") else ""
+            lines[number] = " " * len(line.rstrip("\r\n")) + line[len(line.rstrip("\r\n")):]
     clean = "".join(lines)
+    # Line numbers come from a sorted list of newline offsets; counting newlines from the
+    # start of the text for every link grows with the square of the page length.
+    newlines = [m.start() for m in re.finditer("\n", clean)]
     found: list[Link] = []
+    link_spans: list[tuple[int, int]] = []
     i = 0
     while i < len(clean):
         start = clean.find("[", i)
@@ -837,29 +1696,74 @@ def markdown_links(text: str, path: str) -> list[Link]:
         if depth:
             break
         label = clean[start + 1:end - 1]
-        line = clean.count("\n", 0, start) + 1
+        line = bisect.bisect_left(newlines, start) + 1
         if end < len(clean) and clean[end] == "(":
-            cursor, depth = end + 1, 1
-            while cursor < len(clean) and depth:
-                if clean[cursor] == "\\":
-                    cursor += 2
-                    continue
-                depth += (clean[cursor] == "(") - (clean[cursor] == ")")
-                cursor += 1
-            if not depth:
-                found.append(Link(target_part(clean[end + 1:cursor - 1]), line))
+            source = text if strict_inline else clean
+            cursor = _inline_link_end(source, end, strict=strict_inline)
+            if cursor is not None:
+                raw = source[end + 1:cursor - 1]
+                found.append(Link(target_part(raw), line))
+                link_spans.append((start, cursor))
+                if inline_spans is not None:
+                    inline_spans.append((start, cursor, label))
+                if target_spans is not None:
+                    target = re.match(r"\s*(<[^>]*>|(?:\\.|[^\s])+)", raw)
+                    if target:
+                        target_spans.append((end + 1 + target.start(1), end + 1 + target.end(1)))
                 i = cursor
                 continue
         elif end < len(clean) and clean[end] == "[":
             ref_end = clean.find("]", end + 1)
             if ref_end >= 0:
                 key = def_key(clean[end + 1:ref_end] or label)
-                found.append(Link(definitions.get(key, key), line, "markdown" if key in definitions else "missing-reference", defined_at.get(key)))
-                i = ref_end + 1
-                continue
+                if key in definitions:
+                    found.append(Link(definitions[key], line, "markdown", defined_at[key]))
+                    link_spans.append((start, ref_end + 1))
+                    i = ref_end + 1
+                    continue
+                # Markdown renders an undefined [a][b] as plain text. It is reported as a
+                # forgotten definition only on a page that defines reference links at all:
+                # indexes and adjacent tags such as m[i][j] or [P0][Nit] are common on pages
+                # that define none. A label starting with ^ is a footnote, never a link.
+                if definitions and not key.startswith("^"):
+                    found.append(Link(key, line, "missing-reference"))
+                    i = ref_end + 1
+                    continue
         elif def_key(label) in definitions:
             found.append(Link(definitions[def_key(label)], line, "markdown", defined_at[def_key(label)]))
+            link_spans.append((start, end))
         i = end
+    line_offset = 0
+    list_indents: list[int] = []
+    for number, raw_line in enumerate(clean.split("\n"), 1):
+        stripped = raw_line.strip()
+        if stripped:
+            indent = len(raw_line) - len(raw_line.lstrip(" "))
+            while list_indents and indent < list_indents[-1]:
+                list_indents.pop()
+            cur_indent = list_indents[-1] if list_indents else 0
+            if indent <= cur_indent + 3:
+                basis_match = BASIS_LINE.match(raw_line[indent:])
+                if basis_match:
+                    emph = basis_match.group("emph")
+                    open_emph = emph if (emph and basis_match.group(0).count(emph) == 1) else None
+                    tail_start = indent + basis_match.end()
+                    tail = raw_line[tail_start:]
+                    for ref in BASIS_REF.finditer(tail):
+                        cleaned_target = strip_basis_trailing_punct(ref.group(1), open_emph)
+                        if not cleaned_target:
+                            continue
+                        abs_start = line_offset + tail_start + ref.start(1)
+                        abs_end = abs_start + len(cleaned_target)
+                        if any(a <= abs_start < b for a, b in link_spans):
+                            continue
+                        found.append(Link(cleaned_target, number, "basis", span=(abs_start, abs_end)))
+                        if target_spans is not None:
+                            target_spans.append((abs_start, abs_end))
+                item = _LIST_ITEM_PREFIX.match(raw_line)
+                if item and len(item.group(1)) <= cur_indent + 3:
+                    list_indents.append(item.end())
+        line_offset += len(raw_line) + 1
     if PurePosixPath(path).name in {"AGENTS.md", "CLAUDE.md"}:
         for number, line in enumerate(clean.splitlines(), 1):
             match = re.fullmatch(r"\s*@([^\s]+)\s*", line)
@@ -878,11 +1782,26 @@ def heading_slug(value: str) -> str:
 def anchors(text: str) -> set[str]:
     clean = without_code(text, inline=False)
     result = set(re.findall(r"<(?:a|[a-z][\w-]*)\b[^>]*\b(?:id|name)=[\"']([^\"']+)[\"']", clean, re.I))
+    for ids in heading_anchors(clean).values():
+        result.update(ids)
+    return result
+
+
+def heading_anchors(clean: str) -> dict[int, set[str]]:
+    """Map headings to their own anchors, including duplicate suffixes and explicit IDs."""
+    result: dict[int, set[str]] = {}
     counts: dict[str, int] = {}
     heading_ids: set[str] = set()
-    for line in clean.splitlines():
+    for number, line in enumerate(clean.splitlines(), 1):
         match = re.match(r"^ {0,3}#{1,6}\s+(.+?)\s*#*\s*$", line)
         if match:
+            result[number] = set()
+            # An ID written at the end of the heading, as kramdown, Pandoc and Python-Markdown
+            # read it: {#id}, {: #id} or {#id .class}. Renderers without that syntax, GitHub
+            # among them, build the anchor from the whole heading text, which stays accepted.
+            attributes = re.search(r"\{:?\s*([^{}]*)\}$", match.group(1))
+            if attributes:
+                result[number].update(token[1:] for token in attributes.group(1).split() if len(token) > 1 and token.startswith("#"))
             slug = heading_slug(match.group(1))
             count = counts.get(slug, 0)
             candidate = slug if count == 0 else f"{slug}-{count}"
@@ -891,23 +1810,146 @@ def anchors(text: str) -> set[str]:
                 candidate = f"{slug}-{count}"
             counts[slug] = count + 1
             heading_ids.add(candidate)
-            result.add(candidate)
+            result[number].add(candidate)
     return result
 
 
-def resolve_link(source: str, target: str) -> tuple[str | None, str, str | None]:
+def resolve_link(source: str, target: str, *, local_snapshot: Snapshot | None = None) -> tuple[str | None, str, str | None]:
     """Return local path, fragment, or an unsupported-path reason."""
     parsed = urlsplit(target)
+    if target[:1].isspace():
+        # urlsplit strips leading whitespace, but an angle-bracket destination may
+        # intentionally name a directory or file whose first character is a space.
+        raw_path, marker, raw_fragment = target.partition("#")
+        if "?" in raw_path:
+            return None, "", "Query parameters are not supported on local links"
+        parsed = parsed._replace(scheme="", netloc="", path=raw_path,
+                                query="", fragment=raw_fragment if marker else "")
+    if local_snapshot is not None and _basis_root_file_with_loc(target, parsed):
+        parsed = urlsplit("./" + target)
     if parsed.netloc or (parsed.scheme and parsed.scheme != "file"):
         return None, "", None
     if parsed.scheme == "file" or target.startswith("/") or "\\" in target:
         return None, "", "Machine-absolute or root-absolute link; use a portable relative path"
-    path = unquote(parsed.path)
-    path = re.sub(r":\d+(?::\d+)?$", "", path)
-    resolved = posixpath.normpath(posixpath.join(posixpath.dirname(source), path)) if path else source
+    # Only a literal colon marks a source location. An encoded colon is
+    # part of the filename and must reach the snapshot check intact.
+    location = bool(re.search(r":\d+(?::\d+)?$", parsed.path))
+    path = re.sub(r":\d+(?::\d+)?$", "", parsed.path)
+    if path != parsed.path and (not path or (local_snapshot is not None and unquote(path).endswith("/"))):
+        return None, "", "A source location requires a path"
+    path = unquote(path)
+    joined = posixpath.join(posixpath.dirname(source), path) if path else source
+    if local_snapshot is not None and not local_snapshot.has_local_path(joined):
+        return None, "", "Expected a file or directory in this repository without symlinks or submodules"
+    if local_snapshot is not None and location and not local_snapshot.is_file(posixpath.normpath(joined)):
+        return None, "", "A source location requires a file path"
+    resolved = posixpath.normpath(joined)
     if resolved == ".." or resolved.startswith("../"):
         return None, "", "Link leaves the selected project root"
     return resolved, unquote(parsed.fragment), None
+
+
+LEAVES_ROOT = "Link leaves the selected project root"
+
+
+def _basis_root_file_with_loc(target: str, parsed) -> str | None:
+    """Return exact-case root filename+loc when urlsplit mistook e.g. 'README.md:42:2' for a URL scheme."""
+    if (parsed.scheme and not parsed.netloc and "://" not in target
+            and "." in parsed.scheme and re.fullmatch(r"\d+(?::\d+)?", parsed.path)):
+        return target.split("#", 1)[0].split("?", 1)[0]
+    return None
+
+
+def resolve_basis_link(target: str) -> tuple[str | None, str, str | None]:
+    """Resolve a project-relative @path[#anchor] reference on a 依据：/Basis: line."""
+    try:
+        parsed = urlsplit(target)
+    except ValueError:
+        return None, "", "Basis @reference must be a project-relative path"
+    root_with_loc = _basis_root_file_with_loc(target, parsed)
+    if root_with_loc is None and (parsed.netloc or parsed.scheme):
+        return None, "", "Basis @reference must be a project-relative path"
+    if target.startswith("/") or "\\" in target:
+        return None, "", "Machine-absolute or root-absolute link; use a portable project-relative path"
+    path = unquote(root_with_loc if root_with_loc is not None else parsed.path)
+    if path.startswith("/") or "\\" in path:
+        return None, "", "Machine-absolute or root-absolute link; use a portable project-relative path"
+    path = re.sub(r":\d+(?::\d+)?$", "", path)
+    if not path:
+        return None, "", "Basis @reference must name a project-relative path"
+    resolved = posixpath.normpath(path)
+    if resolved in {".", ".."} or resolved.startswith("../"):
+        return None, "", LEAVES_ROOT
+    return resolved, unquote(parsed.fragment), None
+
+
+def resolve_wiki_link(source: str, link: Link) -> tuple[str | None, str, str | None]:
+    if link.kind == "basis":
+        return resolve_basis_link(link.target)
+    return resolve_link(source, link.target)
+
+
+def external_path(source: str, target: str) -> str | None:
+    """Normalised path of a relative link that leaves the project root, else None."""
+    parsed = urlsplit(target)
+    path = re.sub(r":\d+(?::\d+)?$", "", unquote(parsed.path))
+    resolved = posixpath.normpath(posixpath.join(posixpath.dirname(source), path)) if path else source
+    return resolved if resolved == ".." or resolved.startswith("../") else None
+
+
+def link_fix_hint(wiki: "Wiki", source: str, target: str) -> str:
+    """Suggest the link text that resolves when one '../' too many or too few was written.
+
+    Moving a document or copying a link from another directory often leaves the depth wrong,
+    and an editor shows no sign of it. Only candidates that point at something that exists count.
+    """
+    parsed = urlsplit(target)
+    if parsed.scheme or parsed.netloc or target.startswith("/") or "\\" in target:
+        return ""
+    path = re.sub(r":\d+(?::\d+)?$", "", unquote(parsed.path))
+    if not path:
+        return ""
+    candidates = []
+    if path.startswith("../"):
+        candidates.append(path[3:])
+        if path[3:].startswith("../"):
+            candidates.append(path[6:])
+    candidates.append("../" + path)
+    base = posixpath.dirname(source)
+    for candidate in candidates:
+        resolved = posixpath.normpath(posixpath.join(base, candidate))
+        if resolved == ".." or resolved.startswith("../"):
+            hit = wiki.repo_for(resolved)
+            found = bool(hit and hit[1] and hit[0].status() == "checked-out" and hit[0].exists(hit[1]))
+        else:
+            found = resolved != "." and wiki.snapshot.exists(resolved)
+        if found:
+            suffix = f"#{parsed.fragment}" if parsed.fragment else ""
+            return f" Written as '{candidate}{suffix}' it would resolve to {resolved}."
+    return ""
+
+
+def repo_link_findings(wiki: "Wiki", view: RepoView, rel: str, fragment: str, link: "Link", path: str,
+                       severity: str, anchor_cache: dict[str, set[str]]) -> list[Finding]:
+    """Check one link into a registered repository; count it as unchecked when that repository cannot be read."""
+    if view.status() != "checked-out":
+        view.links_unchecked += 1
+        return []
+    view.links_checked += 1
+    if not view.exists(rel):
+        return [Finding("broken-link", severity, path,
+                        f"Target does not exist with exact case in repository {view.name}: {link.target}", link.line, link.target)]
+    if fragment and rel.lower().endswith((".md", ".markdown")) and view.is_file(rel):
+        key = f"{view.name}\0{rel}"
+        try:
+            if key not in anchor_cache:
+                anchor_cache[key] = anchors(view.text(rel))
+            if fragment not in anchor_cache[key]:
+                return [Finding("broken-anchor", severity, path,
+                                f"ATX/explicit anchor does not exist in repository {view.name}: {link.target}", link.line, link.target)]
+        except WikiError as exc:
+            return [Finding("unreadable-target", severity, path, str(exc), link.line, link.target)]
+    return []
 
 
 def naming_findings_for_path(path: str) -> list[Finding]:
@@ -958,9 +2000,70 @@ def naming_check(wiki: Wiki) -> list[Finding]:
     return findings
 
 
+def unchecked_repo_findings(wiki: Wiki) -> list[Finding]:
+    """One warning per repository or submodule whose links could not be followed; incomplete under --require-repos."""
+    findings: list[Finding] = []
+    missing: list[str] = []
+    for view in wiki.repo_views:
+        status = view.status()
+        if status != "checked-out":
+            missing.append(f"{view.name} ({view.path})")
+        if view.links_unchecked:
+            reason = ("the directory is missing or empty" if status == "not-checked-out"
+                      else "it has no HEAD commit that a staged check could read")
+            findings.append(Finding("repo-not-checked-out", "warning", wiki.config_path,
+                                    f"{view.links_unchecked} links into repository {view.name} were not checked: {reason} at {view.path}. "
+                                    "Check it out there to have them verified.", key=view.name))
+    for sub, count in sorted(wiki.submodule_unchecked.items()):
+        reason = ("a staged check reads only the index, which records the submodule's commit but not its files"
+                  if wiki.snapshot.staged else f"it is not checked out; run git submodule update --init {sub}")
+        findings.append(Finding("repo-not-checked-out", "warning", sub, f"{count} links into submodule {sub} were not checked: {reason}.", key=sub))
+        missing.append(f"submodule {sub}")
+    if wiki.require_repos and missing:
+        raise WikiError("--require-repos: cannot read " + ", ".join(missing) + "; links into them were not verified")
+    return findings
+
+
+def watch_path_findings(wiki: Wiki) -> list[Finding]:
+    """Report remind.watch patterns that match no file: a path moved, or a group watches nothing."""
+    if wiki.remind is None:
+        return []
+    files = wiki.snapshot.files()
+    findings: list[Finding] = []
+    for watch in wiki.remind["watch"]:
+        for kind in ("code", "docs"):
+            dead = [pattern for pattern in watch[kind]
+                    if not any(fnmatch.fnmatchcase(path, pattern) for path in files)]
+            # Code is often listed as one wildcard per file type, and a type that has no
+            # file yet is not drift: a code wildcard counts only when no code pattern matches.
+            if kind == "code" and len(dead) < len(watch[kind]):
+                dead = [pattern for pattern in dead if not any(char in pattern for char in "*?[")]
+            for pattern in dead:
+                findings.append(Finding(
+                    "watch-path-dead", "warning", wiki.config_path,
+                    f"remind.watch '{watch['name']}' {kind} pattern '{pattern}' matches no file; "
+                    "point it at the current path or remove it.",
+                    key=f"{watch['name']}:{kind}:{pattern}"))
+    return findings
+
+
+_STATUS_MISSING_EXAMPLES = {
+    "plan": "状态：执行中。",
+    "proposal": "状态：草案。",
+    "decision": "状态：草案。",
+    "inbox": "状态：待分诊。",
+}
+_PLAN_STATUSES = frozenset({"draft", "active", "blocked", "finished", "superseded"})
+_PROPOSAL_STATUSES = frozenset({"draft", "finished", "superseded", "retired"})
+_DECISION_STATUSES = frozenset({"draft", "current", "superseded", "retired"})
+_INBOX_STATUSES = frozenset({"open", "finished"})
+
+
 def check(wiki: Wiki) -> list[Finding]:
     findings: list[Finding] = []
     snap = wiki.snapshot
+    wiki.unreadable = {}
+    wiki.excluded_links = {}
     required = set(wiki.entrypoints) | set(wiki.page_map)
     for module in wiki.modules:
         required.add(module["entry"])
@@ -973,20 +2076,25 @@ def check(wiki: Wiki) -> list[Finding]:
         if wiki.excluded(path):
             findings.append(Finding("required-excluded", "error", path, "Required path is excluded by configuration"))
         elif not snap.exists(path):
-            findings.append(Finding("missing-entry", "error", path, "Required path is missing from this snapshot"))
+            message = "Required path is missing from this snapshot"
+            link = snap.symlink_above(path)
+            if link is None:
+                findings.append(Finding("missing-entry", "error", path, message))
+            else:
+                # The baseline identifies this finding by the original message, so the hint stays out of the key.
+                findings.append(Finding("missing-entry", "error", path,
+                                        f"{message}. It lies behind the symbolic link {link}, which the check does not follow. "
+                                        "Register only paths whose files are in this repository, or replace the link with regular files.",
+                                        key=message))
     findings.extend(naming_check(wiki))
-    discovered = set()
-    for path in snap.files():
-        if wiki.excluded(path) or not path.lower().endswith((".md", ".markdown")):
-            continue
-        parts = PurePosixPath(path).parts
-        for index, part in enumerate(parts[:-1]):
-            if part == "docs":
-                directory = "/".join(parts[:index + 1])
-                if not wiki.registered(path):
-                    discovered.add(directory)
-    for path in sorted(discovered):
+    for path in sorted(wiki.unregistered_docs()):
         findings.append(Finding("unregistered-docs", "error", path, "Documentation root is not registered or explicitly excluded"))
+    unregistered = wiki.unregistered_markdown()
+    if unregistered:
+        listed = ", ".join(unregistered[:20]) + (f", and {len(unregistered) - 20} more" if len(unregistered) > 20 else "")
+        findings.append(Finding("unregistered-markdown", "warning", wiki.config_path,
+                                f"{len(unregistered)} Markdown files are outside every registered root, module, page and entry point, so check "
+                                f"does not read their links or status: {listed}. Register their directory or exclude it.", key=str(len(unregistered))))
     if snap.staged:
         added_documents = sorted(set(wiki.documents()) & snap.added_files)
         added_current = [p for p in added_documents if wiki.role(p) != "archive"]
@@ -1006,16 +2114,22 @@ def check(wiki: Wiki) -> list[Finding]:
                 findings.append(Finding("duplicate-current-id", "error", path, f"Current ID also belongs to {current_ids[key]} in scope {key[0]}"))
             current_ids[key] = path
     anchor_cache: dict[str, set[str]] = {}
+    unreadable: dict[str, str] = {}
     for path in wiki.documents():
         severity = "warning" if wiki.role(path) == "archive" else "error"
         try:
             text = snap.text(path)
         except WikiError as exc:
-            findings.append(Finding("unreadable", severity, path, str(exc)))
+            reason = str(exc)
+            hint = snap.symlink_hint(path)
+            # The baseline identifies this finding by the original message, so the hint stays out of the key.
+            findings.append(Finding("unreadable", severity, path, reason + hint, key=reason if hint else None))
+            unreadable[path] = reason + hint
             continue
         budget = wiki.page_map.get(path, {}).get("max_chars")
         if budget and len(text) > budget:
             findings.append(Finding("page-budget", severity, path, f"{len(text)} characters exceeds max_chars={budget}"))
+        findings.extend(size_findings(wiki, path, text, budget))
         for link in markdown_links(text, path):
             if link.kind == "missing-reference":
                 findings.append(Finding("missing-reference", severity, path, f"Undefined reference link: {link.target}", link.line))
@@ -1023,48 +2137,148 @@ def check(wiki: Wiki) -> list[Finding]:
             if link.kind == "import" and (urlsplit(link.target).scheme or urlsplit(link.target).netloc):
                 findings.append(Finding("unsupported-import", severity, path, f"Only a local standalone @path import is supported: {link.target}", link.line))
                 continue
-            target, fragment, problem = resolve_link(path, link.target)
+            link_key = f"@{link.target}" if link.kind == "basis" else link.target
+            target, fragment, problem = resolve_wiki_link(path, link)
             if problem:
-                # Imports form a required loading edge; unsupported imports fail closed.
-                level = severity if link.kind == "import" or problem == "Link leaves the selected project root" else "warning"
-                findings.append(Finding("unsupported-link", level, path, f"{problem}: {link.target}", link.line))
+                external = external_path(path, link.target) if problem == LEAVES_ROOT and link.kind == "markdown" else None
+                hit = wiki.repo_for(external) if external else None
+                if hit:
+                    # resolve_link returns no fragment for a link that leaves the root, so read it from the link.
+                    findings.extend(repo_link_findings(wiki, hit[0], hit[1], unquote(urlsplit(link.target).fragment),
+                                                       link, path, severity, anchor_cache))
+                    continue
+                # Imports and basis @references must resolve inside the project root; fail closed.
+                level = severity if link.kind in {"import", "basis"} or problem == LEAVES_ROOT else "warning"
+                message = f"{problem}: {link_key}"
+                # The baseline identifies this finding by the original message, so the hint stays out of the key.
+                key = message
+                if problem == LEAVES_ROOT and link.kind == "markdown":
+                    message += "." + (link_fix_hint(wiki, path, link.target) or " To link into another repository, register it under repos in the configuration.")
+                findings.append(Finding("unsupported-link", level, path, message, link.line, key))
                 continue
             if target is None:
                 continue
-            if not snap.exists(target):
-                findings.append(Finding("broken-link", severity, path, f"Target does not exist with exact case: {link.target}", link.line, link.target))
+            if target in snap.submodule_paths():
+                continue  # The submodule directory itself exists; nothing inside it is read.
+            sub = snap.unreadable_submodule(target)
+            if sub is not None:
+                wiki.submodule_unchecked[sub] = wiki.submodule_unchecked.get(sub, 0) + 1
+                continue
+            missing = not snap.exists(target)
+            if missing or snap.is_symlink(target):
+                outside = wiki.excluded_outside_snapshot(target)
+                if outside is not None:
+                    wiki.excluded_links[outside] = wiki.excluded_links.get(outside, 0) + 1
+                    continue
+            if missing:
+                hint = ("" if link.kind == "basis" else link_fix_hint(wiki, path, link.target)) or snap.behind_symlink_hint(target) or snap.ignored_hint(target)
+                findings.append(Finding("broken-link", severity, path,
+                                        f"Target does not exist with exact case: {link_key}" + ("." + hint if hint else ""),
+                                        link.line, link_key))
                 continue
             if fragment and target.lower().endswith((".md", ".markdown")):
                 try:
                     if target not in anchor_cache:
                         anchor_cache[target] = anchors(snap.text(target))
                     if fragment not in anchor_cache[target]:
-                        findings.append(Finding("broken-anchor", severity, path, f"ATX/explicit anchor does not exist: {link.target}", link.line, link.target))
+                        findings.append(Finding("broken-anchor", severity, path, f"ATX/explicit anchor does not exist: {link_key}", link.line, link_key))
                 except WikiError as exc:
-                    findings.append(Finding("unreadable-target", severity, path, str(exc), link.line, link.target))
-            if (severity == "error" and not wiki.is_decision(path) and snap.is_file(target)
+                    findings.append(Finding("unreadable-target", severity, path, str(exc) + snap.symlink_hint(target), link.line, link_key))
+            # A generated page lists what exists, replaced documents included; nobody chose those links.
+            if (severity == "error" and wiki.role(path) != "generated" and snap.is_file(target)
                     and target.lower().endswith((".md", ".markdown")) and wiki.role(target) != "archive"):
                 raw, kind = wiki.status(target)
-                if kind in {"superseded", "retired"}:
+                # Decision records may cite the record they replace. An entry that is itself a
+                # decision record still must not send readers to an unadopted draft.
+                if kind in {"superseded", "retired"} and not wiki.is_decision(path):
                     level = "error" if wiki.is_entry(path) else "warning"
                     findings.append(Finding("links-replaced-document", level, path,
-                                            f"Links to a document whose status is '{raw}': {link.target}. Link its replacement or the current design instead.",
-                                            link.line, link.target))
+                                            f"Links to a document whose status is '{raw}': {link_key}. Link its replacement or the current design instead.",
+                                            link.line, link_key))
+                elif kind == "draft" and wiki.is_entry(path) and wiki.is_decision(target):
+                    findings.append(Finding("links-draft-decision", "warning", path,
+                                            f"Entry page links to a draft decision record ('{raw}'): {link_key}. "
+                                            "Wait until the decision is adopted ('当前有效') before routing readers to it as current knowledge.",
+                                            link.line, link_key))
+    # The rules below read documents again. One that cannot be read has its finding above
+    # and is left out of wiki.documents() from here on.
+    wiki.unreadable = unreadable
+    findings.extend(unchecked_repo_findings(wiki))
+    findings.extend(watch_path_findings(wiki))
     for path in wiki.documents():
-        if wiki.role(path) == "archive" or not (wiki.is_decision(path) or wiki.is_plan(path)):
+        document_type = wiki.status_type(path)
+        if wiki.role(path) == "archive" or document_type is None:
             continue
         raw, kind = wiki.status(path)
-        if raw is None:
-            findings.append(Finding("status-missing", "warning", path, "Plans and decision records need a status line right below the title, e.g. '状态：执行中。'"))
-        elif kind is None:
+        legacy = wiki.is_legacy(path)
+        if raw is None and not legacy:
+            example = _STATUS_MISSING_EXAMPLES[document_type]
+            findings.append(Finding("status-missing", "warning", path,
+                                    f"This page needs a status line right below the title, e.g. '{example}'"))
+        elif raw is not None and kind is None:
             findings.append(Finding("status-unknown", "warning", path, f"Status '{raw}' is not recognised; add it to status_values in the configuration or use a listed value", key=raw))
-        owner = status_owner(snap.text(path)) if wiki.is_plan(path) else None
-        if owner and not ACTOR.match(owner):
-            findings.append(Finding("owner-format", "error", path, f"Owner '{owner}' must be written as human:<name> or agent:<name>", key=owner))
+        front, front_kind = wiki.frontmatter_status(path)
+        if front is not None and front != raw:
+            # Both the status line and the registered frontmatter field are written.
+            field = wiki.status_frontmatter
+            if front_kind is None:
+                findings.append(Finding("status-unknown", "warning", path,
+                                        f"Frontmatter {field} '{front}' is not recognised; add it to status_values or use a listed value", key=front))
+            elif kind is not None and front_kind != kind:
+                findings.append(Finding("status-mismatch", "warning", path,
+                                        f"Status line says '{raw}' ({kind}) but frontmatter {field} says '{front}' ({front_kind}). "
+                                        "Make them agree, or drop one; the status line is what the tools use", key=f"{field}:{front}"))
+        text = snap.text(path)
+        if document_type == "plan":
+            owner = status_owner(text)
+            if owner and not ACTOR.match(owner):
+                findings.append(Finding("owner-format", "error", path, f"Owner '{owner}' must be written as human:<name> or agent:<name>", key=owner))
+            if kind == "blocked" and not legacy and not status_reason(text):
+                findings.append(Finding("plan-blocked-no-reason", "warning", path,
+                                        "[agent] Plan status is '阻塞' (blocked) but the status line gives no reason. "
+                                        "Write what it is waiting for, e.g. '状态：阻塞。原因：等待 X 的接口评审。'"))
+            if kind == "current" and not legacy:
+                findings.append(Finding("plan-status-current", "warning", path,
+                                        "A plan describes work that ends; '当前有效' (current) is for decisions, not plans. "
+                                        "Mark finished work '已完成' or superseded work '被替代'. If the work has landed and this page "
+                                        "still describes current behaviour, write the lasting content back into docs/ and archive the plan."))
+            if kind is not None and kind not in _PLAN_STATUSES and kind != "current" and not legacy:
+                findings.append(Finding("plan-status-invalid", "warning", path,
+                                        f"Plan uses '{raw}' ({kind}), which is not a valid plan status. "
+                                        "Use draft/active/blocked/finished/superseded (map cancelled plans to finished via status_values).",
+                                        key=kind))
+        elif document_type == "decision" and kind is not None and kind not in _DECISION_STATUSES and not legacy:
+            findings.append(Finding("decision-status-invalid", "warning", path,
+                                    f"Decision record uses '{raw}' ({kind}), which is not a valid decision status. "
+                                    "Use '草案' (draft), '当前有效' (current), '被替代' (superseded), or '废止' (retired).",
+                                    key=kind))
+        elif document_type == "inbox" and kind is not None and kind not in _INBOX_STATUSES and not legacy:
+            findings.append(Finding("inbox-status-invalid", "warning", path,
+                                    f"Inbox item uses '{raw}' ({kind}), which is not a valid inbox status. "
+                                    "Use '待分诊' (open) or '已完成' (finished) with its outcome before archiving.",
+                                    key=kind))
+        elif document_type == "proposal" and kind is not None and kind not in _PROPOSAL_STATUSES and not legacy:
+            findings.append(Finding("proposal-status-invalid", "warning", path,
+                                    f"Proposal uses '{raw}' ({kind}), which is not a valid proposal status. "
+                                    "Proposals hold unsettled exploration ('草案') or an end state (mapped finished, '被替代', or '废止'); "
+                                    "move accepted work into a plan or write lasting conclusions into docs/.",
+                                    key=kind))
+        if (document_type in {"plan", "proposal"} and kind == "finished" and raw is not None
+                and raw.lower() not in {"已完成", "finished"} and not legacy and not status_reason(text)):
+            findings.append(Finding("status-end-no-reason", "warning", path,
+                                    f"Status '{raw}' maps to finished but gives no reason on the status line. "
+                                    f"Add '原因：<理由或去向>。' (or 'Reason: ...') so readers know why it ended or where it went.",
+                                    key=raw))
+    findings.extend(entry_duplicate_check(wiki))
+    findings.extend(agents_stack_findings(wiki))
     findings.extend(orphan_check(wiki))
     findings.extend(review_check(wiki))
     findings.extend(budget_check(wiki))
     findings.extend(trace_check(wiki))
+    if wiki.product_map_files:
+        findings.extend(product_map_data(wiki)[1])
+    if wiki.capability_map_files:
+        findings.extend(capability_map_data(wiki)[1])
     findings.extend(verification_check(wiki))
     findings.extend(reconcile_check(wiki))
     return findings
@@ -1081,7 +2295,7 @@ def orphan_check(wiki: Wiki) -> list[Finding]:
         except WikiError:
             continue
         for link in markdown_links(text, source):
-            target, _, problem = resolve_link(source, link.target)
+            target, _, problem = resolve_wiki_link(source, link)
             if target and not problem and target != source:
                 linked.add(target)
     linked_dirs = {t for t in linked if not snap.is_file(t)}
@@ -1090,17 +2304,18 @@ def orphan_check(wiki: Wiki) -> list[Finding]:
     findings: list[Finding] = []
     for path in current:
         if (path in exempt or wiki.is_entry(path) or wiki.role(path) in {"process", "redirect"}
-                or matches(path, wiki.orphan_ignore) or reached(path)):
+                or matches(path, wiki.orphan_ignore) or reached(path) or wiki.is_legacy(path)):
             continue
         findings.append(Finding("orphan-page", "warning", path,
                                 "[agent] No current document links to this page; link it from the matching index or entry, merge it into another page, or archive it"))
     asset_roots = [r["path"] for r in wiki.roots if r["role"] == "knowledge"] + [m["docs"] for m in wiki.modules if m.get("docs")]
     tool_files = {wiki.config_path, wiki.generated_index, wiki.baseline_path}
     for path in sorted(snap.files()):
-        if (path.lower().endswith((".md", ".markdown")) or path in tool_files or wiki.excluded(path)
+        if (path.lower().endswith((".md", ".markdown")) or path in tool_files
+                or not any(under(path, r) for r in asset_roots) or wiki.excluded(path)
                 or any(part.startswith(".") for part in PurePosixPath(path).parts)
-                or not any(under(path, r) for r in asset_roots) or wiki.root_role(path) == "archive"
-                or matches(path, wiki.orphan_ignore) or reached(path)):
+                or wiki.root_role(path) == "archive"
+                or matches(path, wiki.orphan_ignore) or reached(path) or wiki.is_legacy(path)):
             continue
         findings.append(Finding("orphan-asset", "warning", path,
                                 "[agent] No current document links to this file; link it where it is used and say what it shows, or delete it"))
@@ -1168,13 +2383,20 @@ def verification_check(wiki: Wiki) -> list[Finding]:
     return findings
 
 
-def parse_requirements(wiki: Wiki) -> tuple[dict[str, dict], list[Finding]]:
-    """Requirement headings with their status, acceptance items and evidence, from configured files."""
+def parse_requirements(wiki: Wiki, group: dict) -> tuple[dict[str, dict], list[Finding]]:
+    """Requirement headings with their status, acceptance items and evidence, from one group's files."""
     findings: list[Finding] = []
     requirements: dict[str, dict] = {}
-    patterns = wiki.requirements["patterns"]
+    acceptance_owners: dict[str, str] = {}
+    duplicate_counts: dict[str, int] = {}
+    patterns = group["patterns"]
+    for path in sorted(wiki.unreadable):
+        # Without every requirements file the set of IDs is incomplete, and references to
+        # the missing ones would be reported as unknown.
+        if wiki.role(path) != "archive" and matches(path, group["files"]):
+            raise WikiError(wiki.unreadable[path])
     for path in wiki.documents():
-        if wiki.role(path) == "archive" or not matches(path, wiki.requirements["files"]):
+        if wiki.role(path) == "archive" or not matches(path, group["files"]):
             continue
         clean = without_code(wiki.snapshot.text(path), inline=False).splitlines()
         current: dict | None = None
@@ -1188,11 +2410,24 @@ def parse_requirements(wiki: Wiki) -> tuple[dict[str, dict], list[Finding]]:
                 level = len(match.group("level"))
                 requirement_id = match.group("id")
                 if requirement_id in requirements:
+                    duplicate_counts[requirement_id] = duplicate_counts.get(requirement_id, 1) + 1
                     findings.append(Finding("trace-duplicate-id", "error", path,
-                                            f"Requirement {requirement_id} is also defined in {requirements[requirement_id]['path']}", number, requirement_id))
+                                            f"Requirement {requirement_id} is also defined in {requirements[requirement_id]['path']}",
+                                            number, requirement_id if duplicate_counts[requirement_id] == 2
+                                            else f"{requirement_id}|duplicate-{duplicate_counts[requirement_id]}"))
+                    current = None
+                    continue
+                if requirement_id in acceptance_owners:
+                    duplicate_counts[requirement_id] = duplicate_counts.get(requirement_id, 1) + 1
+                    findings.append(Finding("trace-duplicate-id", "error", path,
+                                            f"Requirement {requirement_id} is also an acceptance item", number,
+                                            requirement_id if duplicate_counts[requirement_id] == 2
+                                            else f"{requirement_id}|duplicate-{duplicate_counts[requirement_id]}"))
+                    current = None
                     continue
                 current = {"path": path, "line": number, "status": None, "raw_status": None,
-                           "accept": {}, "manual_records": set(), "evidence": False, "seen_body": False}
+                           "accept": {}, "manual_records": set(), "evidence": False, "seen_body": False,
+                           "id": requirement_id}
                 requirements[requirement_id] = current
                 continue
             if current is None or not line.strip():
@@ -1206,7 +2441,16 @@ def parse_requirements(wiki: Wiki) -> tuple[dict[str, dict], list[Finding]]:
                     continue
             item = patterns["item"].match(line)
             if item:
-                current["accept"][item.group("id")] = bool(MANUAL_MARK.search(line))
+                acceptance_id = item.group("id")
+                if acceptance_id in acceptance_owners or acceptance_id in requirements:
+                    duplicate_counts[acceptance_id] = duplicate_counts.get(acceptance_id, 1) + 1
+                    findings.append(Finding("trace-duplicate-id", "error", path,
+                                            f"Acceptance {acceptance_id} is defined more than once", number,
+                                            acceptance_id if duplicate_counts[acceptance_id] == 2
+                                            else f"{acceptance_id}|duplicate-{duplicate_counts[acceptance_id]}"))
+                else:
+                    acceptance_owners[acceptance_id] = current["id"]
+                    current["accept"][acceptance_id] = bool(MANUAL_MARK.search(line))
             manual = patterns["check"].match(line)
             if manual and manual.group("id") in current["accept"]:
                 current["manual_records"].add(manual.group("id"))
@@ -1215,19 +2459,382 @@ def parse_requirements(wiki: Wiki) -> tuple[dict[str, dict], list[Finding]]:
     return requirements, findings
 
 
-def trace_check(wiki: Wiki) -> list[Finding]:
-    if wiki.requirements is None:
+MAP_FIELDS = {word.lower(): field for field in ("entry", "action", "visible_result", "requirements")
+              for word in KEYWORDS["map_" + field]}
+MAP_FIELD = re.compile(r"^[-*]\s+([^:：\s][^:：]*)[:：]\s*(.*)$")
+
+
+def validate_requirement_ownership(wiki: Wiki) -> None:
+    if len(wiki.requirement_groups) < 2:
+        return
+    for path in wiki.documents():
+        owners = [g["name"] for g in wiki.requirement_groups if matches(path, g["files"])]
+        if len(owners) > 1 and wiki.role(path) != "archive":
+            raise WikiError(f"{path} matches the files of requirements groups {', '.join(owners)}; each requirements file belongs to one group")
+
+
+def map_requirement_targets(wiki: Wiki, *, for_capabilities: bool = False) -> set[tuple[str, str, str]]:
+    """Keep the owning page and heading: IDs may repeat across requirement groups."""
+    if for_capabilities:
+        validate_requirement_ownership(wiki)
+    targets = set()
+    by_page: dict[str, dict[int, set[str]]] = {}
+    for group in wiki.requirement_groups:
+        requirements, errors = parse_requirements(wiki, group)
+        duplicate_ids = {f.key.split("|", 1)[0] for f in errors
+                         if f.rule == "trace-duplicate-id" and f.key}
+        for rid, item in requirements.items():
+            path = item["path"]
+            if item["status"] in {None, "retired"} or wiki.root_role(path) == "process":
+                continue
+            if for_capabilities and (rid in duplicate_ids or wiki.status(path)[1] in {"superseded", "retired"}):
+                continue
+            if path not in by_page:
+                by_page[path] = heading_anchors(without_code(wiki.snapshot.text(path), inline=False))
+            acceptance = [a for a in item["accept"] if a.rpartition(".")[0] == rid]
+            for anchor in by_page[path].get(item["line"], ()):
+                for identifier in (rid, *acceptance):
+                    if for_capabilities and identifier in duplicate_ids:
+                        continue
+                    targets.add((path, anchor, identifier))
+    return targets
+
+
+def map_requirement_links(path: str, value: str, targets: set[tuple[str, str, str]],
+                          *, local_snapshot: Snapshot | None = None) -> list[dict]:
+    spans: list[tuple[int, int, str]] = []
+    links = _parse_links(value, path, inline_spans=spans, strict_inline=True)
+    if len(spans) != len(links):
         return []
-    requirements, findings = parse_requirements(wiki)
-    if not requirements:
+    if any(markdown_links(label, path) for _, _, label in spans):
+        return []
+    refs = []
+    offset = 0
+    for (start, end, label), link in zip(spans, links):
+        separator = value[offset:start]
+        if (not refs and separator) or (refs and (not separator or separator.strip() not in ("", ",", "、", "，"))):
+            return []
+        dest, anchor, _ = resolve_link(path, link.target, local_snapshot=local_snapshot)
+        if (dest, anchor, label) not in targets:
+            return []
+        refs.append({"id": label, "target": link.target})
+        offset = end
+    return refs if not value[offset:].strip() else []
+
+
+def map_requirement_error_key(path: str, value: str, targets: set[tuple[str, str, str]],
+                              snapshot: Snapshot, identity: object) -> str:
+    """Tie a baseline to the field text and each link's current target validity."""
+    spans: list[tuple[int, int, str]] = []
+    links = _parse_links(value, path, inline_spans=spans, strict_inline=True)
+    states = []
+    for link, span in zip(links, spans):
+        dest, anchor, problem = resolve_link(path, link.target, local_snapshot=snapshot)
+        states.append([link.target, dest, anchor, problem,
+                       (dest, anchor, span[2]) in targets])
+    return json.dumps([identity, value, states] if states else [identity, value], ensure_ascii=False)
+
+
+def map_sections(text: str, levels: range, labels: dict[str, str]):
+    """Collect labelled list items under ATX headings, retaining their original line numbers."""
+    start = 0
+    title = ""
+    fields: list[tuple[int, str, str]] = []
+    for number, line in enumerate(without_code(text, inline=False).splitlines(), 1):
+        heading = re.match(r"^ {0,3}(#{1,6})(?=\s|$)(.*)$", line)
+        if heading and len(heading[1]) < levels.stop:
+            if start:
+                yield start, title, fields
+            start = number if len(heading[1]) in levels else 0
+            title = re.sub(r"\s#+$", "", heading[2].rstrip()).strip()
+            fields = []
+        elif start and (match := MAP_FIELD.match(line)):
+            field = labels.get(match[1].rstrip().lower())
+            if field:
+                fields.append((number, field, match[2].strip()))
+    if start:
+        yield start, title, fields
+
+
+def product_map_goals(text: str):
+    """Each H3 starts a goal. Deeper headings are part of that goal."""
+    return map_sections(text, range(3, 4), MAP_FIELDS)
+
+
+def product_map_data(wiki: Wiki) -> tuple[list[dict], list[Finding]]:
+    """Read the same goal blocks for check and index. Never infer a map from a filename."""
+    items: list[dict] = []
+    findings: list[Finding] = []
+    documents = set(wiki.documents())
+    targets = map_requirement_targets(wiki)
+    for path in wiki.product_map_files:
+        if path not in documents or wiki.role(path) != "knowledge" or wiki.root_role(path) == "process":
+            findings.append(Finding("product-map-page", "error", path,
+                                    "Register an existing Product Map under current knowledge"))
+            continue
+        seen: set[str] = set()
+        for start, goal, entries in product_map_goals(wiki.snapshot.text(path)):
+            fields: dict[str, str] = {}
+            refs = []
+            duplicates = set()
+            for number, field, value in entries:
+                if field in fields:
+                    duplicates.add(field)
+                fields[field] = value
+                if field == "requirements":
+                    refs = map_requirement_links(path, value, targets)
+                    if not refs:
+                        findings.append(Finding("product-map-requirement", "error", path,
+                                                "Link each ID to its registered, non-retired requirement heading "
+                                                "using [ID](page.md#heading)", number, goal))
+            invalid = {key for key in MAP_FIELDS.values() if not fields.get(key)} | duplicates
+            if goal in seen or not goal:
+                invalid.add("goal")
+            seen.add(goal)
+            if invalid:
+                findings.append(Finding("product-map-item", "error", path,
+                                        "Missing, empty or repeated Product Map fields: " + ", ".join(sorted(invalid)),
+                                        start, goal))
+            else:
+                items.append({**fields, "path": path, "line": start, "goal": goal, "requirements": refs})
+        if not seen:
+            findings.append(Finding("product-map-item", "error", path, "Add a ### heading for each user goal"))
+    return items, findings
+
+
+CAPABILITY_FIELDS = {
+    word.lower(): field
+    for field in ("id", "use_when", "implementation", "boundary", "decision", "verify", "requirements")
+    for word in KEYWORDS["map_requirements" if field == "requirements" else "capability_" + field]
+}
+
+
+def capability_blocks(text: str):
+    """A capability lives in one explicitly marked section of an otherwise ordinary page."""
+    for start, name, fields in map_sections(text, range(2, 7), CAPABILITY_FIELDS):
+        if any(key == "id" for _, key, _ in fields):
+            yield start, name, fields
+
+
+def capability_label(raw: str) -> str:
+    """Unwrap only a single code span covering the entire label."""
+    label = raw.strip()
+    if label.startswith("`"):
+        runs = re.finditer(r"`+", label)
+        opening = next(runs)
+        closing = next((run for run in runs if run[0] == opening[0]), None)
+        if closing and closing.end() == len(label):
+            content = label[opening.end():closing.start()]
+            if content.startswith(" ") and content.endswith(" ") and content.strip(" "):
+                return content[1:-1]
+            return content
+    return label
+
+
+def capability_link(wiki: Wiki, path: str, value: str, decision: bool,
+                    documents: set[str], anchor_cache: dict[str, set[str]]) -> dict | None:
+    """Accept exactly one local inline link. Its label is a hint, never a verified symbol."""
+    spans: list[tuple[int, int, str]] = []
+    links = _parse_links(value, path, inline_spans=spans, strict_inline=True)
+    if len(links) != 1 or len(spans) != 1 or spans[0][:2] != (0, len(value)):
+        return None
+    # The link parser masks inline code with spaces. Preserve symbol labels written as code.
+    label = capability_label(value[1:1 + len(spans[0][2])])
+    if markdown_links(spans[0][2], path):
+        return None
+    target = links[0].target
+    if not label or not target or "?" in target or target.endswith("#") or ("#" in target and not decision):
+        return None
+    snap = wiki.snapshot
+    dest, fragment, _ = resolve_link(path, target, local_snapshot=snap)
+    if not dest or wiki.role(dest) == "archive":
+        return None
+    if not decision:
+        return {"path": dest, "label": label}
+    if dest not in documents or not wiki.is_decision(dest) or wiki.status(dest)[1] != "current":
+        return None
+    if fragment:
+        if dest not in anchor_cache:
+            anchor_cache[dest] = anchors(snap.text(dest))
+        if fragment not in anchor_cache[dest]:
+            return None
+    return {"label": label, "target": target}
+
+
+def capability_map_data(wiki: Wiki) -> tuple[list[dict], list[Finding]]:
+    """Use the same declared relationships for checks, both lookup directions and the index."""
+    items: list[dict] = []
+    findings: list[Finding] = []
+    seen: dict[str, str] = {}
+    seen_counts: dict[str, int] = {}
+    documents = set(wiki.documents())
+    commands = {c["name"] for c in wiki.verify["commands"]} if wiki.verify else set()
+    targets = None
+    anchor_cache: dict[str, set[str]] = {}
+    for path in wiki.capability_map_files:
+        if (path not in documents or wiki.role(path) not in {"entry", "knowledge"}
+                or wiki.root_role(path) in {"process", "archive"} or not wiki.snapshot.has_local_path(path)
+                or wiki.status(path)[1] in {"superseded", "retired"}
+                or (wiki.is_decision(path) and wiki.status(path)[1] != "current")):
+            findings.append(Finding("capability-map-page", "error", path,
+                                    "Register a current entry or knowledge page outside process and archive roots"))
+            continue
+        blocks = list(capability_blocks(wiki.snapshot.text(path)))
+        if not blocks:
+            findings.append(Finding("capability-map-item", "error", path,
+                                    "Add a level 2–6 heading with a Capability ID field"))
+        for start, name, rows in blocks:
+            item = {"path": path, "line": start, "name": name, "boundary": "",
+                    "implementations": [], "requirements": [], "decisions": [], "verify": []}
+            keys = [key for _, key, _ in rows]
+            # The ID may come after the failing field. A baseline must never
+            # suppress a different broken reference under the same heading.
+            ids = [value for _, key, value in rows if key == "id"]
+            identity = ids if any(ids) else [name, ""]
+            invalid = {f"missing {key}" for key in {"use_when", "implementation"} - set(keys)}
+            if not name:
+                invalid.add("missing name")
+            for key in ("id", "use_when", "boundary", "requirements"):
+                if keys.count(key) > 1:
+                    invalid.add(f"repeated {key}")
+            for line, key, value in rows:
+                field_key = json.dumps([identity, value], ensure_ascii=False)
+                if key == "requirements":
+                    if targets is None:
+                        targets = map_requirement_targets(wiki, for_capabilities=True)
+                    item[key] = map_requirement_links(path, value, targets, local_snapshot=wiki.snapshot)
+                    if not item[key]:
+                        bad_spans: list[tuple[int, int, str]] = []
+                        parsed_links = _parse_links(value, path, inline_spans=bad_spans, strict_inline=True)
+                        bad_ids = [span[2] for link, span in zip(parsed_links, bad_spans)
+                                   if (lambda resolved: (resolved[0], resolved[1], span[2]) not in targets)
+                                   (resolve_link(path, link.target, local_snapshot=wiki.snapshot))]
+                        detail = f": {', '.join(bad_ids)}" if bad_ids else ""
+                        findings.append(Finding("capability-map-requirement", "error", path,
+                                                "Link each ID to a unique, active requirement heading in this repository" + detail,
+                                                line, map_requirement_error_key(path, value, targets, wiki.snapshot, identity)))
+                elif key == "verify":
+                    if value not in commands:
+                        findings.append(Finding("capability-map-verify", "error", path,
+                                                f"Unknown verify command: {value}", line, field_key))
+                    else:
+                        item[key].append(value)
+                elif key in {"implementation", "decision"}:
+                    ref = capability_link(wiki, path, value, key == "decision", documents, anchor_cache)
+                    if ref:
+                        item[key + "s"].append(ref)
+                    elif key == "decision":
+                        findings.append(Finding("capability-map-decision", "error", path,
+                                                f"Expected one link to a current decision: {value}", line, field_key))
+                    else:
+                        findings.append(Finding("capability-map-implementation", "error", path,
+                                                f"Expected one local file or directory without symlinks or submodules: {value}",
+                                                line, field_key))
+                else:
+                    if not value:
+                        invalid.add(f"empty {key}")
+                    item[key] = value
+            identifier = item["id"]
+            duplicate = None
+            if not re.fullmatch(r"[a-z][a-z0-9]*(?:-[a-z0-9]+)*", identifier):
+                invalid.add("invalid id")
+            elif identifier in seen:
+                duplicate = seen[identifier]
+                seen_counts[identifier] = seen_counts.get(identifier, 1) + 1
+                invalid.add(f"duplicate id {identifier}")
+            else:
+                seen[identifier] = f"{path}:{start}"
+                seen_counts[identifier] = 1
+            if invalid:
+                message = ", ".join(sorted(invalid))
+                if duplicate:
+                    message += f" (first declared at {duplicate})"
+                duplicate_slot = f"duplicate-{seen_counts.get(identifier, 1)}" if duplicate else None
+                findings.append(Finding("capability-map-item", "error", path,
+                                        "Invalid capability fields: " + message, start,
+                                        json.dumps([identity, sorted(invalid), duplicate_slot], ensure_ascii=False)))
+            items.append(item)
+    return ([] if findings else items), findings
+
+
+def capability_terms(item: dict):
+    """Search one field at a time so a phrase cannot span unrelated labels."""
+    for key in ("id", "name", "use_when", "boundary"):
+        yield item[key].casefold()
+    for ref in item["implementations"]:
+        yield ref["label"].casefold()
+        yield ref["path"].casefold()
+    for ref in item["requirements"]:
+        yield ref["id"].casefold()
+
+
+def capability_report(wiki: Wiki, args: argparse.Namespace) -> dict:
+    if any(value is not None and not value.strip() for value in (args.id, args.file, *args.search)):
+        raise WikiError("Capability queries cannot be empty")
+    path = relative_path(args.file) if args.file else None
+    if path and (re.match(r"^[A-Za-z]:[\\/]", path) or path == "."):
+        raise WikiError("Use a project-relative file path")
+    items, findings = capability_map_data(wiki) if wiki.capability_map_files else ([], [])
+    if args.id:
+        items = [item for item in items if item["id"] == args.id]
+    elif path:
+        items = [item for item in items if any(
+            path == ref["path"] or (under(path, ref["path"]) and ref["path"] not in wiki.snapshot.files())
+            for ref in item["implementations"])]
+    elif args.search:
+        needles = {term.casefold() for term in args.search}
+        items = [item for item in items if any(
+            needle in field for field in capability_terms(item) for needle in needles)]
+    return report(wiki, findings, "map", enabled=bool(wiki.capability_map_files), matches=items)
+
+
+def trace_check(wiki: Wiki) -> list[Finding]:
+    """Check each requirements group in its own ID space; one group per configured object."""
+    groups = wiki.requirement_groups
+    validate_requirement_ownership(wiki)
+    findings: list[Finding] = []
+    defined = False
+    coverage: list[dict] = []
+    for group in groups:
+        group_findings, group_coverage = trace_group(wiki, group)
+        findings.extend(group_findings)
+        if group_coverage is not None:
+            defined = True
+            coverage.append(group_coverage)
+    wiki.requirements_coverage = coverage
+    for path in sorted(wiki.snapshot.files()):
+        if not wiki.is_requirement_file(path) or wiki.excluded(path):
+            continue
+        location = wiki.root_role(path)
+        if location in {"process", "archive"}:
+            findings.append(Finding("trace-requirements-location", "warning", path,
+                                    f"Requirements live under a {location} root; they are current knowledge until retired, "
+                                    "so keep them under a knowledge root. Relocate the file with `move`.", key=path))
+    if not defined:
         return findings
+    review_dirs = {posixpath.dirname(p) for p in wiki.documents() if matches(p, wiki.review_patterns)}
+    for path in wiki.documents():
+        if (wiki.role(path) == "archive" or not wiki.is_plan(path) or any(posixpath.dirname(path) == d for d in review_dirs)
+                or wiki.status(path)[1] in {"finished", "superseded", "retired"} or wiki.is_legacy(path)):
+            continue
+        if not re.search(rf"^(?:{kw('covers_requirements')})\s*[:：]\s*\S", wiki.snapshot.text(path), re.M | re.I):
+            findings.append(Finding("trace-plan-scope", "warning", path,
+                                    "Plan does not say which requirements it covers; add '覆盖需求：PW-01' or '覆盖需求：无（原因）'"))
+    return findings
+
+
+def trace_group(wiki: Wiki, group: dict) -> tuple[list[Finding], dict | None]:
+    """Findings for one group, and its coverage summary (None when the group defines no requirement)."""
+    requirements, findings = parse_requirements(wiki, group)
+    if not requirements:
+        return findings, None
     for requirement_id, item in requirements.items():
         if item["status"] is None:
             message = (f"Requirement {requirement_id} needs a status line below its heading: 状态：提出 / 已接受 / 已实现 / 已验证 / 已废止。"
                        if item["raw_status"] is None else f"Requirement {requirement_id} has unknown status '{item['raw_status']}'")
             findings.append(Finding("trace-status-missing", "error", item["path"], message, item["line"], requirement_id))
         for accept_id in item["accept"]:
-            if not accept_id.startswith(requirement_id + "."):
+            if accept_id.rpartition(".")[0] != requirement_id:
                 findings.append(Finding("trace-acceptance-id", "error", item["path"],
                                         f"Acceptance {accept_id} is listed under {requirement_id}; its prefix must match", item["line"], accept_id))
     # Each acceptance ID maps to its requirement; IDs such as FR-1.2.1 cannot be split at the first '.'.
@@ -1235,21 +2842,25 @@ def trace_check(wiki: Wiki) -> list[Finding]:
     known = set(owner)
     # Only text sharing a prefix with a defined ID counts as a reference, so UTF-8 or SHA-256 are not read as IDs.
     prefixes = {requirement_prefix(r) for r in requirements}
-    reference = wiki.requirements["patterns"]["reference"]
-    review_dirs = {posixpath.dirname(p) for p in wiki.documents() if matches(p, wiki.review_patterns)}
-    design_refs: set[str] = set()
+    reference = group["patterns"]["reference"]
     test_refs: set[str] = set()
 
     def scan(path: str, text: str, kind: str) -> None:
+        # Only the map's labelled requirement links select an ID space by destination.
+        mapped = set()
+        if path in wiki.product_map_files and kind != "test":
+            mapped = {n for _, _, fields in product_map_goals(text) for n, field, _ in fields if field == "requirements"}
+        if path in wiki.capability_map_files and kind != "test":
+            mapped.update(n for _, _, fields in capability_blocks(text) for n, field, _ in fields if field == "requirements")
         for number, line in enumerate(text.splitlines(), 1):
+            if number in mapped:
+                continue
             for found in reference.finditer(line):
                 ref = found.group("ref")
                 if requirement_prefix(ref) not in prefixes:
                     continue
                 if ref not in known:
                     findings.append(Finding("trace-unknown-ref", "error", path, f"References {ref}, which is not a defined requirement or acceptance item", number, ref))
-                elif kind == "design":
-                    design_refs.add(owner[ref])
                 elif kind == "test":
                     test_refs.add(ref)
                     test_refs.add(owner[ref])
@@ -1257,30 +2868,26 @@ def trace_check(wiki: Wiki) -> list[Finding]:
     for path in wiki.documents():
         if wiki.role(path) == "archive":
             continue
+        is_requirement_file = matches(path, group["files"])
+        # A group with docs patterns reads references only from those pages and its own files,
+        # so another product's PRD-001 is not taken as this group's PRD-001.
+        if group["docs"] and not is_requirement_file and not matches(path, group["docs"]):
+            continue
         text = wiki.snapshot.text(path)
-        is_requirement_file = matches(path, wiki.requirements["files"])
         if is_requirement_file:
             scan(path, text, "requirement")
         elif wiki.root_role(path) == "process":
             scan(path, text, "process")
         else:
             scan(path, text, "design")
-        if (wiki.is_plan(path) and not any(posixpath.dirname(path) == d for d in review_dirs)
-                and wiki.status(path)[1] not in {"finished", "superseded", "retired"}):
-            if not re.search(rf"^(?:{kw('covers_requirements')})\s*[:：]\s*\S", text, re.M | re.I):
-                findings.append(Finding("trace-plan-scope", "warning", path,
-                                        "Plan does not say which requirements it covers; add '覆盖需求：PW-01' or '覆盖需求：无（原因）'"))
     for path in sorted(wiki.snapshot.files()):
-        if matches(path, wiki.requirements["tests"]) and not wiki.excluded(path) and wiki.root_role(path) != "archive":
+        if matches(path, group["tests"]) and not wiki.excluded(path) and wiki.root_role(path) != "archive":
             try:
                 scan(path, wiki.snapshot.text(path), "test")
             except WikiError:
                 continue
     for requirement_id, item in requirements.items():
         status = item["status"]
-        if status in {"accepted", "implemented", "verified"} and requirement_id not in design_refs:
-            findings.append(Finding("trace-no-design", "warning", item["path"],
-                                    f"Requirement {requirement_id} is {item['raw_status']} but no design or module document references it", item["line"], requirement_id))
         if status in {"accepted", "implemented", "verified"} and not item["accept"]:
             findings.append(Finding("trace-no-acceptance", "warning", item["path"],
                                     f"Requirement {requirement_id} has no acceptance items like '- {requirement_id}.1 …'", item["line"], requirement_id))
@@ -1309,7 +2916,37 @@ def trace_check(wiki: Wiki) -> list[Finding]:
         if status == "verified" and not item["evidence"]:
             findings.append(Finding("trace-no-evidence", "warning", item["path"],
                                     f"Requirement {requirement_id} is verified but has no '证据：' line with a link", item["line"], requirement_id))
-    return findings
+        # 至少有 2 条验收、状态为已实现或已验证、这些验收全部只有人工验证没有测试引用时提示先写测试。
+        if status in {"implemented", "verified"} and len(item["accept"]) >= 2:
+            if all(manual and a not in test_refs for a, manual in item["accept"].items()):
+                findings.append(Finding("trace-all-manual", "warning", item["path"],
+                                        f"Requirement {requirement_id} has {len(item['accept'])} acceptance items, all marked "
+                                        "manual verification with no test. Manual verification is for items no command can prove; "
+                                        "write tests for the ones that can be tested, and mark the rest 人工验证.",
+                                        item["line"], requirement_id))
+    accept_total = tested = manual = untested = 0
+    status_counts: dict[str, int] = {}
+    for item in requirements.values():
+        if item["raw_status"]:
+            status_counts[item["raw_status"]] = status_counts.get(item["raw_status"], 0) + 1
+        for accept_id, is_manual in item["accept"].items():
+            accept_total += 1
+            if accept_id in test_refs:
+                tested += 1
+            elif is_manual:
+                manual += 1
+            else:
+                untested += 1
+    coverage = {
+        "name": group["name"] or "default",
+        "requirements": len(requirements),
+        "acceptance": accept_total,
+        "tested": tested,
+        "manual": manual,
+        "untested": untested,
+        "status": status_counts,
+    }
+    return findings, coverage
 
 
 def finding_sections(text: str) -> list[tuple[str, int, list[str]]]:
@@ -1354,6 +2991,12 @@ def verification_rows(lines: list[str]) -> list[tuple[str, str]]:
 def review_check(wiki: Wiki) -> list[Finding]:
     findings: list[Finding] = []
     documents = wiki.documents()
+    # A review is read as a whole: its plans and findings refer to IDs in its other files.
+    review_dirs = {posixpath.dirname(p) for p in [*documents, *wiki.unreadable]
+                   if wiki.role(p) != "archive" and matches(p, wiki.review_patterns)}
+    for path in sorted(wiki.unreadable):
+        if posixpath.dirname(path) in review_dirs:
+            raise WikiError(wiki.unreadable[path])
     for readme in documents:
         if wiki.role(readme) == "archive" or not matches(readme, wiki.review_patterns):
             continue
@@ -1371,6 +3014,9 @@ def review_check(wiki: Wiki) -> list[Finding]:
                     continue
                 seen[finding_id] = path
                 entries.append((finding_id, path, line, body))
+        if wiki.is_legacy(readme):
+            # A review that existed at adopted_at keeps its own format; only duplicate IDs are checked.
+            continue
         covered: set[str] = set()
         for plan in plans:
             text = wiki.snapshot.text(plan)
@@ -1429,21 +3075,155 @@ def review_check(wiki: Wiki) -> list[Finding]:
     return findings
 
 
+def size_findings(wiki: Wiki, path: str, text: str, budget: int | None, *, blocking: bool = True) -> list[Finding]:
+    """Default page and line length checks; reads only the text already loaded."""
+    if wiki.role(path) == "archive" or matches(path, wiki.size_limits["ignore"]):
+        return []
+    findings: list[Finding] = []
+    role = wiki.role(path)
+    page_chars = wiki.size_limits["process_page_chars"] if role == "process" else wiki.size_limits["page_chars"]
+    error_page_chars = wiki.size_limits["error_page_chars"]
+    # A page that registers its own max_chars has already stated its size; page-budget covers it.
+    if budget is None:
+        if len(text) > error_page_chars:
+            suffix = (
+                "" if blocking else
+                " (reported as a warning in remind; check and pre-commit will fail with exit code 1)"
+            )
+            findings.append(Finding(
+                "page-oversized-error", "error" if blocking else "warning", path,
+                f"{len(text)} characters exceed the hard page limit {error_page_chars}. "
+                f"Split active entries from history and archive closed records, or register max_chars in pages.{suffix}",
+                key="page-oversized-error"))
+        elif len(text) > page_chars:
+            limit_kind = "process page limit" if role == "process" else "default page limit"
+            findings.append(Finding(
+                "page-oversized", "warning", path,
+                f"{len(text)} characters exceed the {limit_kind} {page_chars}. "
+                "Registration tables should keep only open entries and archive closed ones by the page; "
+                "set max_chars in pages if this length is intended."))
+    line_chars = wiki.size_limits["line_chars"]
+    long_lines = [(number, length) for number, length in
+                  ((i, len(line)) for i, line in enumerate(text.splitlines(), 1)) if length > line_chars]
+    if long_lines:
+        first_line, first_length = long_lines[0]
+        findings.append(Finding("line-oversized", "warning", path,
+                                f"Line {first_line} has {first_length} characters, over the default line limit {line_chars}; "
+                                f"{len(long_lines)} line(s) in this document are over the limit. "
+                                "Write one record per line instead of packing a whole table into one line.",
+                                first_line))
+    return findings
+
+
+def agents_stack_findings(wiki: Wiki) -> list[Finding]:
+    """Warn in working-tree mode when ancestor AGENTS.md files stack with this repository's AGENTS.md."""
+    snap = wiki.snapshot
+    if snap.staged or not snap.is_file("AGENTS.md") or matches("AGENTS.md", wiki.size_limits["ignore"]):
+        return []
+    try:
+        local_chars = len(snap.text("AGENTS.md"))
+    except WikiError:
+        return []
+    try:
+        root = snap.root.resolve()
+    except OSError:
+        return []
+    try:
+        home = Path.home().resolve()
+    except (OSError, RuntimeError):
+        home = None
+    stop_at = home if (home is not None and root.is_relative_to(home)) else Path(root.anchor)
+    if root == stop_at or root == root.parent:
+        return []
+    ancestors: list[tuple[Path, int]] = []
+    current = root.parent
+    while True:
+        candidate = current / "AGENTS.md"
+        try:
+            if candidate.is_file() and not candidate.is_symlink():
+                ancestors.append((candidate, len(candidate.read_text(encoding="utf-8", errors="replace"))))
+        except OSError:
+            pass
+        if current == stop_at or current == current.parent:
+            break
+        current = current.parent
+    if not ancestors:
+        return []
+    total = local_chars + sum(size for _, size in ancestors)
+    limit = wiki.size_limits["agents_stack_chars"]
+    if total <= limit:
+        return []
+    def _label(path: Path) -> str:
+        parent = path.parent
+        if parent == parent.parent:
+            return "/AGENTS.md"
+        return f"{parent.name}/AGENTS.md"
+    counts = {}
+    for p, _ in ancestors:
+        lbl = _label(p)
+        counts[lbl] = counts.get(lbl, 0) + 1
+    parts = []
+    for p, size in ancestors:
+        lbl = _label(p)
+        if counts[lbl] > 1:
+            lbl = str(p)
+        parts.append(f"{lbl} ({size} chars)")
+    parent_desc = ", ".join(parts)
+    return [Finding(
+        "agents-stack-oversized", "warning", "AGENTS.md",
+        f"Stacked AGENTS.md files total {total} characters (limit {limit}): local AGENTS.md ({local_chars} chars) "
+        f"+ ancestor {parent_desc}. Nested repositories inherit parent AGENTS.md into every agent session; "
+        "keep only hard rules here and move details into docs/.")]
+
+
+def entry_duplicate_check(wiki: Wiki) -> list[Finding]:
+    """AGENTS.md and CLAUDE.md in the same directory that hold the same content verbatim."""
+    snap = wiki.snapshot
+    directories: dict[str, dict[str, str]] = {}
+    for path in snap.files():
+        name = posixpath.basename(path)
+        if name in ("AGENTS.md", "CLAUDE.md") and not wiki.excluded(path):
+            directories.setdefault(posixpath.dirname(path), {})[name] = path
+    findings: list[Finding] = []
+    for pair in directories.values():
+        if "AGENTS.md" not in pair or "CLAUDE.md" not in pair:
+            continue
+        try:
+            agents = snap.text(pair["AGENTS.md"]).strip()
+            claude = snap.text(pair["CLAUDE.md"]).strip()
+        except WikiError:
+            continue
+        if agents == claude and len(agents) > 200:
+            findings.append(Finding("entry-duplicate", "warning", pair["CLAUDE.md"],
+                                    f"Holds the same content as {pair['AGENTS.md']} verbatim. "
+                                    "Keep one copy and replace the other with a single line '@AGENTS.md' import.",
+                                    key=pair["AGENTS.md"]))
+    return findings
+
+
 def budget_check(wiki: Wiki) -> list[Finding]:
     if not wiki.dir_budgets:
         return []
     counts: dict[str, int] = {}
     for path in wiki.documents():
+        if wiki.is_legacy(path):
+            continue  # With adopted_at, only documents added since adoption count.
         directory = posixpath.dirname(path)
         counts[directory] = counts.get(directory, 0) + 1
     findings = []
     for directory, count in sorted(counts.items()):
-        for pattern, limit in wiki.dir_budgets.items():
-            if fnmatch.fnmatchcase(directory, pattern) and count > limit:
-                findings.append(Finding("dir-budget", "warning", directory,
-                                        f"{count} documents directly in this directory exceed the budget {limit} for '{pattern}'. "
-                                        "Merge small records into sections or archive finished work.", key=pattern))
-                break
+        # When several patterns match one directory, the most specific (longest) pattern
+        # sets the budget; the directory is reported against that one pattern only.
+        matching = [(pattern, limit) for pattern, limit in wiki.dir_budgets.items()
+                    if fnmatch.fnmatchcase(directory, pattern)]
+        if not matching:
+            continue
+        pattern, limit = max(matching, key=lambda item: len(item[0]))
+        if count > limit:
+            counted = "documents added since adopted_at" if wiki.adopted_at else "documents"
+            findings.append(Finding("dir-budget", "warning", directory,
+                                    f"{count} {counted} directly in this directory exceed the budget {limit} for '{pattern}'. "
+                                    "Merge small records into sections or archive finished work.", key=pattern))
     return findings
 
 
@@ -1515,6 +3295,15 @@ def report(wiki: Wiki, findings: list[Finding], command: str, **extra: object) -
             "roots": wiki.roots,
             "modules": [m["name"] for m in wiki.modules],
             "excluded": wiki.excludes,
+            "git_ignored": wiki.snapshot.ignore_source(),
+            "adopted_at": wiki.legacy()[0] if wiki.adopted_at else None,
+            "unregistered_markdown": {"count": len(wiki.unregistered_markdown()), "paths": wiki.unregistered_markdown()[:20]},
+            **({"repos": [view.describe() for view in wiki.repo_views]} if wiki.repo_views else {}),
+            **({"submodules": [{"path": sub, "checked_out": wiki.snapshot.submodule_checked_out(sub),
+                                "links_unchecked": wiki.submodule_unchecked.get(sub, 0)}
+                               for sub in sorted(wiki.snapshot.submodule_paths())]} if wiki.snapshot.submodule_paths() else {}),
+            **({"excluded_links": [{"path": excluded, "links_unchecked": count}
+                                   for excluded, count in sorted(wiki.excluded_links.items())]} if wiki.excluded_links else {}),
             "not_checked": ["prose correctness", "arbitrary Markdown/host syntax", "runtime contract behavior", "external URLs"],
         },
         "errors": errors,
@@ -1524,24 +3313,149 @@ def report(wiki: Wiki, findings: list[Finding], command: str, **extra: object) -
     }
 
 
-def output_report(result: dict, as_json: bool) -> None:
+def config_not_committed_report(snapshot: Snapshot, command: str, config_path: str) -> dict:
+    """Staged check or reminder when the configuration is in neither the index nor HEAD.
+
+    The project has not committed its adoption yet, so there is nothing to check against a
+    committed baseline. Report that nothing was checked, as a warning, and exit 0 so the hook
+    does not block a project that has not finished adopting. A configuration present in HEAD but
+    removed from the index is a different case (this commit deletes it) and stays incomplete.
+    """
+    message = (f"[agent] {config_path} is in neither the Git index nor HEAD, so this project has not committed "
+               f"its ProjectWiki adoption yet. No staged content was checked; commit the configuration to enable "
+               f"staged checks.")
+    return {
+        "command": command,
+        "result": "not_checked",
+        "tool_version": VERSION,
+        "snapshot": snapshot.identifier,
+        "head_baseline": (snapshot.head_oid or "unborn"),
+        "config": config_path,
+        "coverage": {"not_checked": ["all staged content: the configuration is not committed"]},
+        "errors": 0,
+        "warnings": 1,
+        "findings": [asdict(Finding("config-not-committed", "warning", config_path, message))],
+    }
+
+
+COMPACT_EXEMPT_RULES = frozenset({
+    "page-oversized-error",
+    "agents-stack-oversized",
+    "hooks-not-installed",
+    "legacy-lifecycle",
+    "decision-sync",
+    "review-trailer-incomplete",
+    "review-trailer-unknown-group",
+    "docs-review-due",
+    "docs-review-overdue",
+    "docs-not-updated",
+})
+
+
+def _is_compact_exempt(item: dict) -> bool:
+    """Errors, [user] warnings, commit-action notices, and hard alerts are never folded."""
+    if item.get("severity") == "error":
+        return True
+    if item.get("rule") in COMPACT_EXEMPT_RULES:
+        return True
+    return str(item.get("message", "")).startswith("[user]")
+
+
+def output_report(result: dict, as_json: bool, *, show_all: bool = False) -> None:
     if as_json:
         print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
         return
+    compact = result.get("command") == "remind" and not show_all
     print(f"{result['command']}: {result['result']} ({result.get('errors', 0)} errors, {result.get('warnings', 0)} warnings)")
     print(f"Snapshot: {result['snapshot']}")
-    for item in result.get("findings", []):
-        location = item["path"] + (f":{item['line']}" if item.get("line") else "")
-        print(f"{item['severity'].upper()} {item['rule']} {location}: {item['message']}")
+    if result.get("coverage", {}).get("git_ignored") == "not-applied":
+        print("Git ignore rules: not applied (no Git work tree, Git unavailable, or the root itself is ignored); every file under the root was read")
+    for item in result.get("coverage", {}).get("excluded_links", []):
+        print(f"Links not checked: {item['links_unchecked']} into {item['path']}, which is excluded and has no file in this snapshot")
+    for group in result.get("coverage", {}).get("requirements", []):
+        print(f"requirements[{group['name']}]: {group['requirements']} requirements, {group['acceptance']} acceptance items: "
+              f"{group['tested']} with tests, {group['manual']} manual only, {group['untested']} untested")
+    findings = result.get("findings", [])
+    if compact:
+        counts: dict[str, list[dict]] = {}
+        for item in findings:
+            if not _is_compact_exempt(item):
+                counts.setdefault(item["rule"], []).append(item)
+        emitted_rules: set[str] = set()
+        for item in findings:
+            rule = item["rule"]
+            if _is_compact_exempt(item) or len(counts.get(rule, [])) <= REMIND_GROUP_LIMIT:
+                location = item["path"] + (f":{item['line']}" if item.get("line") else "")
+                print(f"{item['severity'].upper()} {rule} {location}: {item['message']}")
+            elif rule not in emitted_rules:
+                emitted_rules.add(rule)
+                group = counts[rule]
+                sample = ", ".join(g["path"] for g in group[:REMIND_GROUP_LIMIT])
+                extra = len(group) - REMIND_GROUP_LIMIT
+                print(f"WARNING {rule} ({len(group)} items): {sample} (+{extra} more; run with --all)")
+    else:
+        for item in findings:
+            location = item["path"] + (f":{item['line']}" if item.get("line") else "")
+            print(f"{item['severity'].upper()} {item['rule']} {location}: {item['message']}")
+    if result["command"] == "map" and not result["errors"]:
+        if not result["enabled"]:
+            print("Capability map disabled. Register capability_map.files to enable it.")
+        elif not result["matches"]:
+            print("No registered matches. Undeclared capabilities are unknown.")
+        for item in result["matches"]:
+            print(f"\n{item['name']} [{item['id']}]  {item['path']}:{item['line']}")
+            print(f"  Use when: {item['use_when']}")
+            if item["boundary"]:
+                print(f"  Boundary: {item['boundary']}")
+            for ref in item["implementations"]:
+                print(f"  Implementation: {ref['label']}  {ref['path']}")
+            for ref in item["requirements"]:
+                print(f"  Requirement: {ref['id']}  {ref['target']}")
+            for ref in item["decisions"]:
+                print(f"  Decision: {ref['label']}  {ref['target']}")
+            if item["verify"]:
+                print("  Verify: " + ", ".join(item["verify"]))
     for key in ("source", "destination", "source_sha256", "plan_sha256", "history_match", "hooks", "git_hooks", "archive_ignore", "output", "exported", "written", "after_check"):
         if key in result:
             print(f"{key}: {result[key]}")
     for item in result.get("writes") or []:
         print(f"WRITE {item}")
-    for item in result.get("watch_status", []):
-        print(f"WATCH {item['name']}: {item['commits']} commits, {item['lines']} lines since {item['since'] or 'start of scanned history'}")
-    for item in result.get("active_plans", []):
-        print(f"PLAN {item['path']}: {item['status']}, owner {item['owner'] or 'not written'}")
+    watches = result.get("watch_status", [])
+    if compact and len(watches) > REMIND_WATCH_LIMIT:
+        shown = [
+            w for w in watches
+            if w.get("commits", 0) > 0 or w.get("lines", 0) > 0 or w.get("since") in {UNCOMMITTED_DOCS, "this commit"}
+        ]
+        omitted = len(watches) - len(shown)
+        for item in shown:
+            print(f"WATCH {item['name']}: {item['commits']} commits, {item['lines']} lines since {item['since'] or 'start of scanned history'}")
+        if omitted:
+            print(f"WATCH: {omitted} other group(s) with 0 commits omitted; run with --all")
+    else:
+        for item in watches:
+            print(f"WATCH {item['name']}: {item['commits']} commits, {item['lines']} lines since {item['since'] or 'start of scanned history'}")
+    plans = result.get("active_plans", [])
+    if compact and len(plans) > REMIND_PLAN_LIMIT:
+        active = [p for p in plans if "reason" not in p]
+        blocked = [p for p in plans if "reason" in p]
+        ordered = active + blocked
+        shown = ordered[:REMIND_PLAN_LIMIT]
+        print(f"PLANS: {len(plans)} active/blocked ({len(active)} active, {len(blocked)} blocked); "
+              f"showing {len(shown)} (+{len(plans) - len(shown)} more; run with --all)")
+        for item in shown:
+            line = f"PLAN {item['path']}: {item['status']}, owner {item['owner'] or 'not written'}"
+            if "reason" in item:
+                reason = item["reason"] or "not written"
+                if len(reason) > 80:
+                    reason = reason[:79] + "…"
+                line += f", reason {reason}"
+            print(line)
+    else:
+        for item in plans:
+            line = f"PLAN {item['path']}: {item['status']}, owner {item['owner'] or 'not written'}"
+            if "reason" in item:
+                line += f", reason {item['reason'] or 'not written'}"
+            print(line)
     for change in result.get("affected_links", []):
         print(f"LINK {change['path']}:{change['line']}: {change['target']} -> {change['suggested_target']} ({change['note']})")
 
@@ -1566,7 +3480,15 @@ def index_data(wiki: Wiki) -> dict:
         if info["review_by"]:
             page["review_by"] = info["review_by"].isoformat()
         pages.append(page)
-    return {"version": 1, "project_name": wiki.config.get("project_name", ""), "pages": pages}
+    data = {"version": 1, "project_name": wiki.config.get("project_name", ""), "pages": pages}
+    for name, files, reader in (("product_map", wiki.product_map_files, product_map_data),
+                                ("capability_map", wiki.capability_map_files, capability_map_data)):
+        if files:
+            items, errors = reader(wiki)
+            if errors:
+                raise WikiError(f"{errors[0].path}: {errors[0].message}; run check before generating the index")
+            data[name] = items
+    return data
 
 
 def new_path_report(wiki: Wiki, path: str) -> dict:
@@ -1588,18 +3510,50 @@ def new_path_report(wiki: Wiki, path: str) -> dict:
 LINK_TARGET_PREFIX = re.compile(r"(?:\]\(\s*<?|\]:\s*<?|^\s*@)$")
 
 
-def rewrite_link_targets(text: str, changes: dict[tuple[int, str, str], int]) -> str | None:
-    """Replace link targets on the given 1-based lines; None when a target cannot be located exactly.
+def basis_location_and_query(raw_target: str) -> tuple[str, str]:
+    """Return (:line[:col] suffix, ?query) preserved from a raw Basis @reference."""
+    parsed = urlsplit(raw_target)
+    root_with_loc = _basis_root_file_with_loc(raw_target, parsed)
+    raw_path = unquote(root_with_loc if root_with_loc is not None else parsed.path)
+    loc_match = re.search(r"(:\d+(?::\d+)?)$", raw_path)
+    loc = loc_match.group(1) if loc_match else ""
+    query = f"?{parsed.query}" if parsed.query else ""
+    return loc, query
+
+
+def basis_target_roundtrips(suggested: str, expected_target: str, expected_fragment: str,
+                            expected_loc: str = "", expected_query: str = "") -> bool:
+    """Confirm a rewritten Basis @reference parses back to the exact intended destination."""
+    parsed = [link for link in _parse_links(f"Basis: @{suggested}\n", "") if link.kind == "basis"]
+    if len(parsed) != 1 or parsed[0].target != suggested:
+        return False
+    target, fragment, problem = resolve_basis_link(parsed[0].target)
+    if problem is not None or target != expected_target or fragment != expected_fragment:
+        return False
+    return basis_location_and_query(parsed[0].target) == (expected_loc, expected_query)
+
+
+def rewrite_link_targets(text: str, changes: dict[tuple[int, str, str], int],
+                         span_changes: list[tuple[int, int, str, str]] | None = None) -> str | None:
+    """Replace link targets by line or exact character span; None when a target cannot be located exactly.
 
     `changes` maps (line, old target, new target) to the number of occurrences expected on
-    that line. Lines are split on "\\n" only, the same way markdown_links numbers them, so
-    every other byte, including "\\r" and text inside code, stays as it was.
+    that line. `span_changes` lists exact (start, end, old target, new target) offsets in
+    `text` recorded by the parser (used for Basis @references so prose or Markdown labels
+    on the same line are never edited). Lines are split on "\\n" only, the same way
+    markdown_links numbers them, so every other byte, including "\\r" and text inside code,
+    stays as it was.
     """
     lines = text.split("\n")
     clean = without_code(text).split("\n")
     if len(clean) != len(lines):
         return None
-    edits: dict[int, list[tuple[int, str, str]]] = {}
+    line_starts: list[int] = []
+    offset = 0
+    for line_text in lines:
+        line_starts.append(offset)
+        offset += len(line_text) + 1
+    absolute_edits: list[tuple[int, int, str, str]] = []
     for (line, old, new), count in changes.items():
         if not 0 < line <= len(lines):
             return None
@@ -1608,23 +3562,39 @@ def rewrite_link_targets(text: str, changes: dict[tuple[int, str, str], int]) ->
                  if LINK_TARGET_PREFIX.search(cleaned[:m.start()]) and cleaned[m.end():m.end() + 1] in {")", ">", " ", "\t", "\r", ""}]
         if len(spots) != count or any(original[p:p + len(old)] != old for p in spots):
             return None
-        edits.setdefault(line, []).extend((p, old, new) for p in spots)
-    for line, items in edits.items():
-        original = lines[line - 1]
-        items.sort()
-        if any(a[0] + len(a[1]) > b[0] for a, b in zip(items, items[1:])):
+        base = line_starts[line - 1]
+        absolute_edits.extend((base + p, base + p + len(old), old, new) for p in spots)
+    for start, end, old, new in span_changes or []:
+        if start < 0 or end > len(text) or text[start:end] != old:
             return None
-        # Right to left, so earlier positions stay valid.
-        for position, old, new in reversed(items):
-            original = original[:position] + new + original[position + len(old):]
-        lines[line - 1] = original
-    return "\n".join(lines)
+        absolute_edits.append((start, end, old, new))
+    absolute_edits.sort()
+    if any(a[1] > b[0] for a, b in zip(absolute_edits, absolute_edits[1:])):
+        return None
+    # Right to left, so earlier offsets stay valid.
+    updated = text
+    for start, end, _old, new in reversed(absolute_edits):
+        updated = updated[:start] + new + updated[end:]
+    return updated
 
 
 def archive_plan(wiki: Wiki, path: str) -> dict:
     """Compute everything an archive move would do, without writing."""
+    root = wiki.require_archive_root()
+    return relocation_plan(wiki, path, f"{root}/{relative_path(path)}", kind="archive")
+
+
+def relocation_plan(wiki: Wiki, path: str, destination: str, kind: str = "archive") -> dict:
+    """Compute everything a move would do, without writing.
+
+    `archive` passes a destination under its archive root; `move` passes an
+    arbitrary registered destination. Everything else (the carried files, the
+    incoming and outgoing links to rewrite, the collision and manifest hashing,
+    the plan hash) is identical, so both share this core.
+    """
     path = relative_path(path)
-    if wiki.root_role(path) == "archive":
+    destination = relative_path(destination)
+    if kind == "archive" and wiki.root_role(path) == "archive":
         raise WikiError("Source is already under an archive root")
     documents = wiki.documents()
     is_directory = not wiki.snapshot.is_file(path) and wiki.snapshot.exists(path)
@@ -1642,10 +3612,24 @@ def archive_plan(wiki: Wiki, path: str) -> dict:
         if path not in documents:
             raise WikiError("Source must be a registered, readable Markdown document")
         sources, others, manifest = {path}, [], []
-    root = wiki.require_archive_root()
-    destination = f"{root}/{path}"
-    moved = lambda p: f"{root}/{p}" if p in sources or (is_directory and under(p, path)) else p
+
+    def moved(p: str) -> str:
+        if p == path:
+            return destination
+        if is_directory and under(p, path):
+            return destination + p[len(path):]
+        return p
+
     findings: list[Finding] = []
+    protected = move_protected_source(wiki, path)
+    if protected:
+        findings.append(Finding("move-source-protected", "error", path, f"Source cannot be moved because {protected}"))
+    if under(destination, path):
+        findings.append(Finding("move-invalid", "error", destination, "Destination is inside the source directory"))
+    for checked_path in sorted({path, destination} | sources):
+        if not relocation_path_safe(wiki.snapshot.root, checked_path):
+            findings.append(Finding("archive-unsafe-path", "error", checked_path,
+                                    "A path used by the move contains a symbolic link or leaves the project root"))
     blocked_by = archive_destination_conflict(wiki.snapshot.root, destination)
     if wiki.snapshot.exists(destination) or blocked_by:
         findings.append(Finding("archive-collision", "error", destination,
@@ -1655,47 +3639,80 @@ def archive_plan(wiki: Wiki, path: str) -> dict:
                                 f"{len(others)} other files move with the directory; their links are not inspected: " + ", ".join(others[:5]) + (" ..." if len(others) > 5 else "")))
     affected = []
     changes: dict[str, dict[tuple[int, str, str], int]] = {}
+    basis_spans: dict[str, list[tuple[int, int, str, str, int]]] = {}
+    basis_manual: dict[str, list[tuple[int, str]]] = {}
+    manifest_paths = {item[0] for item in manifest}
     for source in documents:
         text = wiki.snapshot.text(source)
         for link in markdown_links(text, source):
-            target, fragment, problem = resolve_link(source, link.target)
+            target, fragment, problem = resolve_wiki_link(source, link)
             if source in sources and (problem or link.kind == "missing-reference"):
                 findings.append(Finding("archive-unresolved-link", "warning", source, f"Cannot propose a portable move for {link.target}: {problem or 'undefined reference'}", link.line))
             if problem or target is None or link.kind == "missing-reference":
                 continue
             inside_source = source in sources
-            inside_target = target in sources or (is_directory and under(target, path))
-            if inside_source == inside_target:
-                # Unrelated, or both ends move together and the relative path stays valid.
-                continue
-            if inside_source and not wiki.snapshot.exists(target):
-                findings.append(Finding("archive-unresolved-target", "warning", source, f"Existing target cannot be located: {link.target}", link.line))
-                continue
-            new_source, new_target = moved(source), moved(target)
-            suggested = posixpath.relpath(new_target, posixpath.dirname(new_source) or ".")
-            if fragment:
-                suggested += "#" + fragment
-            direction = "outgoing" if inside_source else "incoming"
-            if direction == "incoming" and wiki.is_entry(source) and wiki.role(source) != "archive":
+            inside_target = target in sources or (is_directory and (target == path or target in manifest_paths))
+            if link.kind == "basis":
+                if not inside_target:
+                    if inside_source and not wiki.snapshot.exists(target):
+                        findings.append(Finding("archive-unresolved-target", "warning", source, f"Existing target cannot be located: {link.target}", link.line))
+                    continue
+                new_target = moved(target)
+                loc, query = basis_location_and_query(link.target)
+                suggested = new_target + loc + query + (f"#{fragment}" if fragment else "")
+                direction = "outgoing" if inside_source else "incoming"
+            else:
+                if inside_source == inside_target:
+                    # Unrelated, or both ends move together and the relative path stays valid.
+                    continue
+                if inside_source and not wiki.snapshot.exists(target):
+                    findings.append(Finding("archive-unresolved-target", "warning", source, f"Existing target cannot be located: {link.target}", link.line))
+                    continue
+                new_source, new_target = moved(source), moved(target)
+                suggested = posixpath.relpath(new_target, posixpath.dirname(new_source) or ".")
+                if fragment:
+                    suggested += "#" + fragment
+                direction = "outgoing" if inside_source else "incoming"
+            if kind == "archive" and direction == "incoming" and wiki.is_entry(source) and wiki.role(source) != "archive":
                 findings.append(Finding("archive-entry-link", "warning", source,
                                         f"[agent] Entry page will link into history ({suggested}); link the current document instead if one exists", link.line, link.target))
             written_at = link.defined_at or link.line
             affected.append({"path": source, "line": written_at, "target": link.target, "suggested_target": suggested, "direction": direction,
                              "note": "rewritten by --apply; the moved file keeps the same content, so the link keeps its meaning"})
-            key = (written_at, link.target, suggested)
-            # Several uses of one reference definition share a single written target.
-            per_file = changes.setdefault(source, {})
-            per_file[key] = 1 if link.defined_at else per_file.get(key, 0) + 1
+            if link.kind == "basis":
+                if link.span is None or not basis_target_roundtrips(suggested, new_target, fragment, loc, query):
+                    basis_manual.setdefault(source, []).append((written_at, link.target))
+                else:
+                    basis_spans.setdefault(source, []).append((link.span[0], link.span[1], link.target, suggested, written_at))
+            else:
+                key = (written_at, link.target, suggested)
+                # Several uses of one reference definition share a single written target.
+                per_file = changes.setdefault(source, {})
+                per_file[key] = 1 if link.defined_at else per_file.get(key, 0) + 1
     rewrites: dict[str, str] = {}
-    for source, items in sorted(changes.items()):
-        manual = [old for _, old, new in items if "%" in old or re.search(r"\s", new)]
-        updated = None if manual else rewrite_link_targets(wiki.snapshot.text(source), items)
+    for source in sorted(set(changes) | set(basis_spans) | set(basis_manual)):
+        items = changes.get(source, {})
+        spans = basis_spans.get(source, [])
+        manual_basis = basis_manual.get(source, [])
+        manual = ([old for _, old, new in items if "%" in old or re.search(r"\s", new)]
+                  + [old for _, old in manual_basis])
+        updated = None if manual else rewrite_link_targets(
+            wiki.snapshot.text(source),
+            items,
+            [(s, e, old, new) for s, e, old, new, _ in spans],
+        )
         if updated is None:
+            all_olds = {old for _, old, _ in items} | {old for _, _, old, _, _ in spans} | {old for _, old in manual_basis}
+            all_lines = [ln for ln, _, _ in items] + [ln for _, _, _, _, ln in spans] + [ln for ln, _ in manual_basis]
             findings.append(Finding("archive-rewrite-manual", "warning", source,
-                                    "Links in this file cannot be rewritten mechanically (escaped, percent-encoded or ambiguous targets); --apply refuses. Edit them by hand: "
-                                    + ", ".join(sorted({old for _, old, _ in items})), min(items)[0]))
+                                    "Links in this file cannot be rewritten mechanically (escaped, percent-encoded, delimiter-unsafe or ambiguous targets); --apply refuses. Edit them by hand: "
+                                    + ", ".join(sorted(all_olds)), min(all_lines)))
         else:
             rewrites[source] = updated
+    for checked_path in sorted(rewrites):
+        if not relocation_path_safe(wiki.snapshot.root, checked_path):
+            findings.append(Finding("archive-unsafe-path", "error", checked_path,
+                                    "A rewrite path contains a symbolic link or leaves the project root"))
     source_hash = digest(b"".join(p.encode() + b"\0" + wiki.snapshot.read(p) for p in sorted(sources)))
     plan_inputs = {"destination": destination, "sources": source_hash, "manifest": manifest,
                    "rewrites": {p: [digest(wiki.snapshot.read(p)), digest(t.encode("utf-8"))] for p, t in rewrites.items()}}
@@ -1755,7 +3772,8 @@ def archive_report(wiki: Wiki, path: str) -> dict:
                   source_kind="directory" if plan["is_directory"] else "document", documents_moved=sorted(plan["sources"]),
                   other_files_moved=plan["other_files"],
                   source_sha256=plan["source_sha256"], plan_sha256=plan["plan_sha256"], affected_links=plan["affected"],
-                  writes=False, limitations=["whole-document or whole-directory only", "links inside a moved directory are kept as they are",
+                  writes=False, limitations=["whole-document or whole-directory only",
+                                             "document-relative links inside a moved directory are kept as they are; project-relative Basis @references targeting moved files are rewritten",
                                              "does not decide whether a topic is retired", "does not create redirects",
                                              "links in files outside the registered documents (code comments, excluded directories) are not found",
                                              f"run again with --apply --expect {plan['plan_sha256']} to perform exactly this plan"])
@@ -1803,17 +3821,50 @@ def write_replacing(target: Path, data: bytes) -> None:
     os.replace(temporary, target)
 
 
+def relocation_path_safe(root: Path, path: str) -> bool:
+    """Reject symlink components, including dangling links, and escapes from root."""
+    root = root.resolve()
+    current = root
+    for part in PurePosixPath(path).parts:
+        current = current / part
+        if current.is_symlink():
+            return False
+    return current.resolve().is_relative_to(root)
+
+
 def move_file_without_overwrite(source: Path, destination: Path) -> None:
-    """Move one file while refusing a destination that appeared after preview."""
-    if destination.exists():
-        raise FileExistsError(destination)
-    try:
-        os.link(source, destination)
-        os.unlink(source)
-    except OSError:
-        if destination.exists():
+    """Atomically move an entry only when the destination does not exist.
+
+    Without renameat2 the operation fails closed; a check followed by rename
+    could overwrite an entry created by another writer in between.
+    """
+    libc = ctypes.CDLL(None, use_errno=True)
+    rename = getattr(libc, "renameat2", None)
+    if rename is None:
+        info = source.lstat()
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError(errno.ENOTSUP, "atomic no-replace rename is unavailable")
+        identity = (info.st_dev, info.st_ino)
+        os.link(source, destination, follow_symlinks=False)
+        try:
+            os.unlink(source)
+        except OSError as exc:
+            try:
+                info = destination.lstat()
+                if (info.st_dev, info.st_ino) != identity:
+                    raise OSError("destination changed before hard-link cleanup")
+                os.unlink(destination)
+            except OSError as cleanup_error:
+                error = OSError(f"{exc}; hard-link cleanup incomplete: {cleanup_error}")
+                error.partial_destination = destination
+                raise error from exc
             raise
-        os.rename(source, destination)
+        return
+    rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    rename.restype = ctypes.c_int
+    if rename(-100, os.fsencode(source), -100, os.fsencode(destination), 1) != 0:
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code), str(destination))
 
 
 def restore_bytes(target: Path, data: bytes, mode: int) -> None:
@@ -1826,7 +3877,14 @@ def restore_bytes(target: Path, data: bytes, mode: int) -> None:
 
 
 def archive_apply(wiki: Wiki, path: str, expect: str, summary: str | None) -> dict:
-    plan = archive_plan(wiki, path)
+    root = wiki.require_archive_root()
+    return relocation_apply(wiki, path, f"{root}/{relative_path(path)}", expect, kind="archive", summary=summary)
+
+
+def relocation_apply(wiki: Wiki, path: str, destination: str, expect: str, kind: str = "archive", summary: str | None = None) -> dict:
+    command = f"{kind}-apply"
+    # archive_apply keeps calling archive_plan by name so its tests can observe the plan step.
+    plan = archive_plan(wiki, path) if kind == "archive" else relocation_plan(wiki, path, destination, kind=kind)
     findings = list(plan["findings"])
     root = wiki.snapshot.root
     blocked = [f for f in findings if f.severity == "error" or f.rule == "archive-rewrite-manual"]
@@ -1843,16 +3901,16 @@ def archive_apply(wiki: Wiki, path: str, expect: str, summary: str | None) -> di
             index_update = None
     extra = {"source": plan["path"], "destination": plan["destination"], "plan_sha256": plan["plan_sha256"], "affected_links": plan["affected"]}
     if any(f.severity == "error" for f in findings):
-        return report(wiki, findings, "archive-apply", writes=[], **extra)
+        return report(wiki, findings, command, writes=[], **extra)
     reread = set(plan["rewrites"]) | set(plan["sources"]) | ({index_update[0]} if index_update else set())
     changed = [p for p in sorted(reread) if (root / p).read_bytes() != wiki.snapshot.read(p)]
     if changed:
         findings.append(Finding("archive-plan-changed", "error", changed[0], "Files changed while the plan was being prepared: " + ", ".join(changed) + "; nothing was written"))
-        return report(wiki, findings, "archive-apply", writes=[], **extra)
+        return report(wiki, findings, command, writes=[], **extra)
     if plan["is_directory"] and directory_manifest(root, plan["path"]) != plan["manifest"]:
         findings.append(Finding("archive-plan-changed", "error", plan["path"],
                                 "Files in the directory were added, removed or changed while the plan was being prepared; nothing was written"))
-        return report(wiki, findings, "archive-apply", writes=[], **extra)
+        return report(wiki, findings, command, writes=[], **extra)
     # Prepare every rewritten file before moving anything. The staging directory
     # lives inside the repository so os.replace remains on the same filesystem;
     # it is removed on both success and failure.
@@ -1894,14 +3952,20 @@ def archive_apply(wiki: Wiki, path: str, expect: str, summary: str | None) -> di
             shutil.rmtree(stage_root, ignore_errors=True)
         findings.append(Finding("archive-prepare-failed", "error", plan["path"],
                                 f"Could not prepare all archive writes; nothing was moved: {exc}"))
-        return report(wiki, findings, "archive-apply", writes=[], **extra)
+        return report(wiki, findings, command, writes=[], **extra)
 
     writes: list[str] = []
+    partial_writes: list[str] = []
     source, destination = root / plan["path"], root / plan["destination"]
-    created_dirs: list[Path] = []
+    created_dirs: list[tuple[Path, tuple[int, int]]] = []
     source_removed = False
     file_moved = False
+    file_identity: tuple[int, int] | None = None
     applied_targets: list[str] = []
+    applied_identities: dict[str, tuple[int, int]] = {}
+    moved_entries: list[tuple[str, tuple[int, int]]] = []
+    destination_created = False
+    destination_identity: tuple[int, int] | None = None
 
     def ensure_parent(target: Path) -> None:
         missing: list[Path] = []
@@ -1911,7 +3975,22 @@ def archive_apply(wiki: Wiki, path: str, expect: str, summary: str | None) -> di
             parent = parent.parent
         for directory in reversed(missing):
             directory.mkdir()
-            created_dirs.append(directory)
+            info = directory.lstat()
+            created_dirs.append((directory, (info.st_dev, info.st_ino)))
+            partial_writes.append(f"created directory {directory.relative_to(root)}")
+
+    def remember_replaced(final: str) -> None:
+        nonlocal file_identity
+        info = (root / final).lstat()
+        identity = (info.st_dev, info.st_ino)
+        if final == plan["destination"]:
+            file_identity = identity
+        if posixpath.dirname(final) == plan["destination"]:
+            name = posixpath.basename(final)
+            for index, (entry, _) in enumerate(moved_entries):
+                if entry == name:
+                    moved_entries[index] = (entry, identity)
+                    break
 
     def rollback() -> list[str]:
         errors: list[str] = []
@@ -1919,52 +3998,92 @@ def archive_apply(wiki: Wiki, path: str, expect: str, summary: str | None) -> di
             target = root / final
             existed, data, mode = backups[final]
             try:
+                info = target.lstat()
+                if (info.st_dev, info.st_ino) != applied_identities[final] or not target.is_file() or target.is_symlink() or target.read_bytes() != targets[final]:
+                    raise OSError("rewritten file changed after this operation")
                 if existed:
                     restore_bytes(target, data, mode)
+                    remember_replaced(final)
                 elif final in source_for_target:
                     source_path = source_for_target[final]
                     restore_bytes(target, wiki.snapshot.read(source_path),
                                   source_modes[source_path])
+                    remember_replaced(final)
                 elif target.exists():
                     target.unlink()
             except OSError as exc:
                 errors.append(f"restore {final}: {exc}")
         try:
             if file_moved:
+                info = destination.lstat()
+                if (info.st_dev, info.st_ino) != file_identity:
+                    raise OSError("moved file changed before rollback")
                 move_file_without_overwrite(destination, source)
-            elif destination.exists():
-                if not source.exists():
+            elif destination_created:
+                info = destination.lstat()
+                if (info.st_dev, info.st_ino) != destination_identity:
+                    raise OSError("destination directory changed before rollback")
+                if source_removed:
                     source.mkdir()
-                for entry in sorted(os.listdir(destination)):
-                    os.rename(destination / entry, source / entry)
-                os.rmdir(destination)
-            elif source_removed:
-                errors.append("archive directory destination disappeared before rollback")
+                for entry, identity in reversed(moved_entries):
+                    item = destination / entry
+                    info = item.lstat()
+                    if (info.st_dev, info.st_ino) != identity:
+                        raise OSError(f"moved entry changed: {item}")
+                    move_file_without_overwrite(item, source / entry)
+                destination.rmdir()
         except OSError as exc:
+            partial_destination = getattr(exc, "partial_destination", None)
+            if partial_destination is not None:
+                partial_writes.append(f"created hard link {partial_destination.relative_to(root)} during rollback")
             errors.append(f"move {plan['destination']} back to {plan['path']}: {exc}")
-        for directory in sorted(created_dirs, key=lambda item: len(item.parts), reverse=True):
+        for directory, identity in sorted(created_dirs, key=lambda item: len(item[0].parts), reverse=True):
             try:
+                info = directory.lstat()
+                if (info.st_dev, info.st_ino) != identity:
+                    raise OSError("directory changed before rollback")
                 directory.rmdir()
-            except OSError:
-                pass
+            except OSError as exc:
+                errors.append(f"remove created directory {directory}: {exc}")
         return errors
 
     try:
+        for checked_path in sorted({plan["path"], plan["destination"]} | set(plan["rewrites"]) | set(targets)):
+            if not relocation_path_safe(root, checked_path):
+                raise OSError(f"unsafe relocation path: {checked_path}")
         ensure_parent(destination)
         if plan["is_directory"]:
             os.mkdir(destination)  # Fails if the target appeared since the plan was made.
+            destination_created = True
+            info = destination.lstat()
+            destination_identity = (info.st_dev, info.st_ino)
+            partial_writes.append(f"created directory {plan['destination']}")
             for entry in sorted(os.listdir(source)):
-                os.rename(source / entry, destination / entry)
+                item = source / entry
+                info = item.lstat()
+                move_file_without_overwrite(item, destination / entry)
+                moved_entries.append((entry, (info.st_dev, info.st_ino)))
+                partial_writes.append(f"moved {plan['path']}/{entry} -> {plan['destination']}/{entry}")
             os.rmdir(source)
             source_removed = True
         else:
+            info = source.lstat()
+            file_identity = (info.st_dev, info.st_ino)
             move_file_without_overwrite(source, destination)
             file_moved = True
         writes.append(f"moved {plan['path']} -> {plan['destination']}")
         for final, staged in staged_files.items():
             target = root / final
+            if not relocation_path_safe(root, final):
+                raise OSError(f"unsafe relocation path: {final}")
             ensure_parent(target)
+            original = source_for_target.get(final, final)
+            if not target.is_file() or target.is_symlink() or target.read_bytes() != wiki.snapshot.read(original):
+                raise OSError(f"rewrite target changed: {final}")
             os.replace(staged, target)
+            info = target.lstat()
+            applied_identities[final] = (info.st_dev, info.st_ino)
+            remember_replaced(final)
             applied_targets.append(final)
             if final in rewrite_targets:
                 writes.append(f"rewrote links in {final}")
@@ -1972,22 +4091,106 @@ def archive_apply(wiki: Wiki, path: str, expect: str, summary: str | None) -> di
                 writes.append(f"added a row to {final}")
     except (OSError, WikiError) as exc:
         rollback_errors = rollback()
+        partial_destination = getattr(exc, "partial_destination", None)
+        if partial_destination is not None:
+            partial_writes.append(f"created hard link {partial_destination.relative_to(root)}")
+            rollback_errors.append(f"hard-link cleanup incomplete at {partial_destination}")
         findings.append(Finding("archive-apply-failed", "error", plan["path"],
-                                f"Archive commit failed and was rolled back: {exc}"))
+                                f"Archive commit failed; rollback {'was incomplete' if rollback_errors else 'completed'}: {exc}"))
         if rollback_errors:
             findings.append(Finding("archive-rollback-failed", "error", plan["path"],
                                     "Rollback was incomplete: " + "; ".join(rollback_errors)))
         if stage_root is not None:
             shutil.rmtree(stage_root, ignore_errors=True)
-        return report(wiki, findings, "archive-apply", writes=[], **extra)
+        return report(wiki, findings, command, writes=partial_writes + writes if rollback_errors else [], **extra)
     if stage_root is not None:
         shutil.rmtree(stage_root, ignore_errors=True)
-    after = Wiki(Snapshot(root), wiki.config_path)
-    after_findings, _ = apply_baseline(after, check(after))
+    try:
+        after = Wiki(Snapshot(root), wiki.config_path)
+        after_findings, _ = apply_baseline(after, check(after))
+    except (OSError, WikiError) as exc:
+        findings.append(Finding("archive-after-check-failed", "error", plan["path"],
+                                f"Files were written but the post-move check could not run: {exc}"))
+        return report(wiki, findings, command, writes=writes, after_check="incomplete", **extra)
     after_errors = sum(f.severity == "error" for f in after_findings)
-    return report(wiki, findings + after_findings, "archive-apply", writes=writes,
+    return report(wiki, findings + after_findings, command, writes=writes,
                   after_check="failed" if after_errors else "passed_with_warnings" if after_findings else "passed",
                   next_steps=["files are moved, not staged; stage the deletion and the new path together"], **extra)
+
+
+def move_protected_source(wiki: Wiki, path: str) -> str | None:
+    """Reason a path may not be moved, or None. Covers tool files and generated output."""
+    protected = {p for p in (wiki.config_path, wiki.baseline_path, wiki.generated_index, wiki.archive_index) if p}
+    if wiki.archive_root():
+        protected.add(wiki.archive_index or f"{wiki.archive_root()}/INDEX.md")
+    if any(under(item, path) for item in protected):
+        return "it is or contains a configuration, baseline, generated index or history index file"
+    if wiki.generated_index and (under(path, posixpath.dirname(wiki.generated_index) or wiki.generated_index) or under(posixpath.dirname(wiki.generated_index) or wiki.generated_index, path)):
+        return f"it is inside the generated index directory {posixpath.dirname(wiki.generated_index)}"
+    return None
+
+
+def move_rejections(wiki: Wiki, path: str, destination: str) -> list[Finding]:
+    """Move-only refusals checked before the shared relocation core runs.
+
+    Destination paths outside the project root or with '..' already raise in
+    relative_path; this adds the registered-root, protected-source, identity,
+    archive-root and naming rules move needs on top of the shared checks.
+    """
+    findings: list[Finding] = []
+    if not wiki.snapshot.exists(path):
+        findings.append(Finding("move-invalid", "error", path, "Source does not exist"))
+    if path == destination:
+        findings.append(Finding("move-invalid", "error", path, "Source and destination are the same path"))
+    if under(destination, path) and path != destination:
+        findings.append(Finding("move-invalid", "error", destination, "Destination is inside the source directory"))
+    protected = move_protected_source(wiki, path)
+    if protected:
+        findings.append(Finding("move-source-protected", "error", path, f"This file cannot be moved because {protected}"))
+    module_docs = [m["docs"] for m in wiki.modules if m.get("docs")]
+    in_module_docs = any(under(destination, docs) for docs in module_docs)
+    if wiki.root_role(destination) is None and not in_module_docs:
+        findings.append(Finding("move-destination-outside", "error", destination,
+                                "Destination is not under any registered root (knowledge, process or archive) or module docs directory; move only between registered locations"))
+    elif wiki.root_role(destination) == "archive":
+        findings.append(Finding("move-use-archive", "error", destination,
+                                "[agent] Destination is an archive root; use 'archive' instead so the move is recorded in the history index"))
+    # Only a renamed file goes through new-path naming; a pure directory change keeps the name.
+    if PurePosixPath(path).name != PurePosixPath(destination).name:
+        findings.extend(naming_findings_for_path(destination))
+    return findings
+
+
+def move_report(wiki: Wiki, path: str, destination: str) -> dict:
+    path, destination = relative_path(path), relative_path(destination)
+    rejections = move_rejections(wiki, path, destination)
+    if any(f.severity == "error" for f in rejections):
+        return report(wiki, rejections, "move-preview", source=path, destination=destination, writes=False)
+    plan = relocation_plan(wiki, path, destination, kind="move")
+    return report(wiki, rejections + plan["findings"], "move-preview", source=plan["path"], destination=plan["destination"],
+                  source_kind="directory" if plan["is_directory"] else "document", documents_moved=sorted(plan["sources"]),
+                  other_files_moved=plan["other_files"],
+                  source_sha256=plan["source_sha256"], plan_sha256=plan["plan_sha256"], affected_links=plan["affected"],
+                  writes=False, limitations=["whole-document or whole-directory only",
+                                             "document-relative links inside a moved directory are kept as they are; project-relative Basis @references targeting moved files are rewritten",
+                                             "does not create redirects",
+                                             "links in files outside the registered documents (code comments, excluded directories) are not found",
+                                             "if generated_index covers the moved files, run index --write afterwards to refresh it",
+                                             f"run again with --apply --expect {plan['plan_sha256']} to perform exactly this plan"])
+
+
+def move_apply(wiki: Wiki, path: str, destination: str, expect: str) -> dict:
+    path, destination = relative_path(path), relative_path(destination)
+    rejections = move_rejections(wiki, path, destination)
+    if any(f.severity == "error" for f in rejections):
+        return report(wiki, rejections, "move-apply", source=path, destination=destination, writes=[])
+    result = relocation_apply(wiki, path, destination, expect, kind="move")
+    if rejections:
+        result["findings"] = [asdict(f) for f in rejections] + result["findings"]
+        result["warnings"] += sum(f.severity == "warning" for f in rejections)
+        if result["errors"] == 0 and result["warnings"]:
+            result["result"] = "passed_with_warnings"
+    return result
 
 
 def matches(path: str, patterns: list[str]) -> bool:
@@ -1996,6 +4199,45 @@ def matches(path: str, patterns: list[str]) -> bool:
 
 def git_text(root: Path, *args: str) -> str:
     return run_git(root, "-c", "core.quotePath=false", *args).decode("utf-8", "surrogateescape")
+
+
+def git_records(root: Path, *args: str):
+    """Yield the records of a Git command, split at the \\x1e separator, as Git prints them.
+
+    A history query usually has its answer after the first few commits. The caller stops
+    reading there and Git is stopped with it, so the query costs what was read, not the
+    whole window. The records are the same ones git_text(...).split("\\x1e")[1:] gives.
+    Stopping early is not an error; a failure Git reports at the end of its output is.
+    """
+    with tempfile.TemporaryFile() as errors:
+        process = subprocess.Popen(["git", "-C", str(root), "-c", "core.quotePath=false", *args],
+                                   stdout=subprocess.PIPE, stderr=errors, bufsize=0)
+        finished = False
+        try:
+            pending = b""
+            started = False
+            while True:
+                chunk = process.stdout.read(65536)
+                if not chunk:
+                    break
+                pieces = (pending + chunk).split(b"\x1e")
+                pending = pieces.pop()
+                for piece in pieces:
+                    if started:
+                        yield piece.decode("utf-8", "surrogateescape")
+                    started = True
+            if started:
+                yield pending.decode("utf-8", "surrogateescape")
+            finished = True
+        finally:
+            if not finished:
+                process.kill()
+            process.stdout.close()
+            process.wait()
+        if process.returncode:
+            errors.seek(0)
+            message = errors.read().decode("utf-8", "replace").strip()
+            raise WikiError(f"Git snapshot unavailable: {message or 'git command failed'}")
 
 
 def has_head(root: Path) -> bool:
@@ -2088,6 +4330,328 @@ def message_trailers(root: Path, message_file: str) -> list[str]:
             if line.lower().startswith(prefix)]
 
 
+def adoption_commits(wiki: Wiki) -> set[str]:
+    """Full commit IDs that count as adoption commits (B1).
+
+    An adoption commit is the first commit that added the configuration file
+    (config_path, found with git log --diff-filter=A, oldest one kept), plus the
+    commit named by adopted_at when it is set. Changes such a commit makes to a
+    watch group's docs do not reset that group's count unless the commit message
+    marks the group reviewed. When the configuration was never committed there is
+    no adoption commit and behaviour is unchanged.
+    """
+    if wiki._adoption_commits is not None:
+        return wiki._adoption_commits
+    root = wiki.snapshot.root
+    if not has_head(root):
+        wiki._adoption_commits = set()
+        return wiki._adoption_commits
+    commits: set[str] = set()
+    added = git_text(root, "log", "--diff-filter=A", "--format=%H", "--", wiki.config_path).split()
+    if added:
+        commits.add(added[-1])
+    legacy = wiki.legacy()
+    if legacy is not None:
+        commits.add(legacy[0])
+    wiki._adoption_commits = commits
+    return commits
+
+
+# A frontmatter line setting a mechanical field, e.g. "updated: 2026-10-28".
+_MECHANICAL_FRONTMATTER = re.compile(r"^(?:updated|created|date|status|phase)\s*[:：]", re.I)
+_LINK_PLACEHOLDER = "\x00LINK\x00"
+
+
+def _normalize_document(text: str, status_line_substantial: bool) -> tuple[str, ...]:
+    """Normalize mechanical values in their document context, preserving line order."""
+    spans: list[tuple[int, int]] = []
+    _parse_links(text, "", spans)
+    for start, end_span in reversed(sorted(spans)):
+        text = text[:start] + _LINK_PLACEHOLDER + text[end_span:]
+    lines = text.splitlines()
+    end = None
+    if lines and lines[0].lstrip("\ufeff").strip() == "---":
+        end = next ( (i for i in range(1, len(lines))
+                     if lines[i].strip() in ("---", "...")), None)
+    status_index = status_line_index(text)
+    normalized = []
+    mechanical = False
+    for i, line in enumerate(lines):
+        if end is not None and 0 < i < end:
+            if line and not line[0].isspace() and not line.startswith("#"):
+                mechanical = bool(_MECHANICAL_FRONTMATTER.match(line))
+                if mechanical:
+                    key = re.split(r"[:：]", line, maxsplit=1)[0]
+                    normalized.append(f"\x00FM\x00{key.strip().lower()}")
+                    continue
+            elif mechanical and (not line.strip() or line[0].isspace()):
+                continue
+        if i == status_index and (end is None or i > end) and not status_line_substantial:
+            normalized.append("\x00STATUS\x00")
+        else:
+            normalized.append(line)
+    return tuple(normalized)
+
+
+def text_is_substantial(before: str, after: str, status_line_substantial: bool) -> bool:
+    """Compare complete ordered texts after removing only mechanical differences."""
+    return (_normalize_document(before, status_line_substantial) !=
+            _normalize_document(after, status_line_substantial))
+
+
+def substantial_paths_from_entries(before_entries: dict[str, tuple[str, str]],
+                                   after_entries: dict[str, tuple[str, str]],
+                                   read_before, read_after, candidates: set[str],
+                                   status_line_substantial: bool, prepare=None) -> set[str]:
+    """Classify changed paths from immutable blob entries, pairing mechanical moves."""
+    if not candidates:
+        return set()
+    removed = {p for p in before_entries.keys() - after_entries.keys()
+               if before_entries[p][0] in REGULAR_FILE_MODES}
+    added = {p for p in after_entries.keys() - before_entries.keys()
+             if after_entries[p][0] in REGULAR_FILE_MODES}
+    moved: set[str] = set()
+
+    def pair(removed_paths, added_paths, key_before, key_after):
+        sources: dict[object, list[str]] = {}
+        destinations: dict[object, list[str]] = {}
+        for path in sorted(removed_paths - moved):
+            sources.setdefault(key_before(path), []).append(path)
+        for path in sorted(added_paths - moved):
+            destinations.setdefault(key_after(path), []).append(path)
+        for key in sources.keys() & destinations.keys():
+            for source, destination in zip(sources[key], destinations[key]):
+                moved.update((source, destination))
+
+    if removed and added:
+        pair(removed, added, lambda p: before_entries[p][1], lambda p: after_entries[p][1])
+    # Mechanical edits exist only in Markdown, so only Markdown files are read to pair a
+    # move; other files move only with identical content. A commit can add or remove
+    # large binaries beside a document, and normalizing those stalls the commit hook.
+    remaining_removed = {p for p in removed - moved if p.lower().endswith(MARKDOWN_SUFFIXES)}
+    remaining_added = {p for p in added - moved if p.lower().endswith(MARKDOWN_SUFFIXES)}
+    pair_needed = bool(remaining_removed and remaining_added and
+                       candidates & (remaining_removed | remaining_added))
+    if prepare is not None:
+        prepare(remaining_removed if pair_needed else set(),
+                remaining_added if pair_needed else set(), candidates - moved)
+    if pair_needed:
+        def normalized(data: bytes):
+            return _normalize_document(data.decode("utf-8", "replace"), status_line_substantial)
+        pair(remaining_removed, remaining_added,
+             lambda p: normalized(read_before(p)), lambda p: normalized(read_after(p)))
+    hits: set[str] = set()
+    for path in candidates - moved:
+        before_entry = before_entries.get(path)
+        after_entry = after_entries.get(path)
+        if before_entry == after_entry or (before_entry and after_entry and
+                before_entry[1] == after_entry[1] and
+                before_entry[0] in REGULAR_FILE_MODES and after_entry[0] in REGULAR_FILE_MODES):
+            continue
+        if any(e is not None and e[0] not in REGULAR_FILE_MODES for e in (before_entry, after_entry)):
+            hits.add(path)
+            continue
+        before = read_before(path).decode("utf-8", "replace") if before_entry else ""
+        after = read_after(path).decode("utf-8", "replace") if after_entry else ""
+        if text_is_substantial(before, after, status_line_substantial):
+            hits.add(path)
+    return hits
+
+
+def substantial_paths_in_commit(root: Path, commit: str, candidates: set[str],
+                                status_line_substantial: bool) -> set[str]:
+    """Classify a commit's captured blob changes with the same rule as staged changes."""
+    if not candidates:
+        return set()
+    raw = run_git(root, "diff-tree", "-r", "--raw", "-z", "--no-renames", "--relative", "--root", commit)
+    fields = raw.split(b"\0")
+    before: dict[str, tuple[str, str]] = {}
+    after: dict[str, tuple[str, str]] = {}
+    i = 0
+    while i < len(fields):
+        header = fields[i]
+        i += 1
+        if not header.startswith(b":"):
+            continue
+        if i >= len(fields):
+            raise WikiError("Incomplete git diff-tree output")
+        path = fields[i].decode("utf-8", "surrogateescape")
+        i += 1
+        old_mode, new_mode, old_oid, new_oid, _status = header[1:].decode("ascii").split()
+        if old_mode != "000000":
+            before[path] = (old_mode, old_oid)
+        if new_mode != "000000":
+            after[path] = (new_mode, new_oid)
+    blobs: dict[str, bytes] = {}
+    def prepare(removed, added, paths):
+        wanted: set[str] = set()
+        needed_paths = set()
+        for path in paths:
+            old, new = before.get(path), after.get(path)
+            if old == new or any(e is not None and e[0] not in REGULAR_FILE_MODES for e in (old, new)):
+                continue
+            if old and new and old[1] == new[1]:
+                continue
+            needed_paths.add(path)
+        for entries, selected in ((before, removed | needed_paths), (after, added | needed_paths)):
+            wanted.update(entries[p][1] for p in selected if p in entries and
+                          entries[p][0] in REGULAR_FILE_MODES)
+        if not wanted:
+            return
+        ordered = sorted(wanted)
+        result = subprocess.run(["git", "-C", str(root), "cat-file", "--batch"],
+                                input=("\n".join(ordered) + "\n").encode("ascii"),
+                                capture_output=True, check=False)
+        if result.returncode:
+            raise WikiError("Cannot read Git blobs: " + result.stderr.decode("utf-8", "replace").strip())
+        output = result.stdout
+        offset = 0
+        for oid in ordered:
+            end = output.find(b"\n", offset)
+            if end < 0:
+                raise WikiError("Incomplete Git batch header")
+            header = output[offset:end].split()
+            if len(header) != 3 or header[0].decode("ascii") != oid or header[1] != b"blob":
+                raise WikiError("Invalid Git batch blob header")
+            try:
+                size = int(header[2])
+            except ValueError as exc:
+                raise WikiError("Invalid Git batch blob size") from exc
+            offset = end + 1
+            if size < 0 or offset + size >= len(output) or output[offset + size:offset + size + 1] != b"\n":
+                raise WikiError("Incomplete Git batch blob")
+            blobs[oid] = output[offset:offset + size]
+            offset += size + 1
+    def read(entries, path):
+        return blobs[entries[path][1]]
+    return substantial_paths_from_entries(before, after, lambda p: read(before, p),
+                                          lambda p: read(after, p), candidates,
+                                          status_line_substantial, prepare)
+
+
+
+def staged_substantial_paths(snapshot: Snapshot, candidates: set[str],
+                             status_line_substantial: bool) -> set[str]:
+    """Classify changes using the captured HEAD and index entries and blobs."""
+    return substantial_paths_from_entries(snapshot.head_entries, snapshot.entries,
+                                          snapshot.head_read, snapshot.read, candidates,
+                                          status_line_substantial)
+
+
+def merge_document_substantial(documents: list[bytes], status_line_substantial: bool) -> bool:
+    """Compare complete normalized documents against every parent of a merge."""
+    from collections import Counter
+    normalized = [_normalize_document(data.decode("utf-8", "replace"), status_line_substantial)
+                  for data in documents]
+    after = normalized[-1]
+    added_sets = []
+    deleted_sets = []
+    for before in normalized[:-1]:
+        added: set[int] = set()
+        deleted: Counter[str] = Counter()
+        for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, before, after, autojunk=False).get_opcodes():
+            if tag != "equal":
+                added.update(range(j1, j2))
+                deleted.update(before[i1:i2])
+        added_sets.append(added)
+        deleted_sets.append(deleted)
+    common_deleted = deleted_sets[0]
+    for deleted in deleted_sets[1:]:
+        common_deleted &= deleted
+    return bool(set.intersection(*added_sets) or common_deleted)
+
+
+def merge_integration_changes(root: Path, commit: str, parents: int, paths: set[str]):
+    """Read one combined patch for watched paths; return changes and raw object IDs."""
+    if not paths:
+        return [], {}
+    raw = run_git(root, "diff-tree", "--cc", "-r", "--raw", "-z", "-p", "--no-abbrev",
+                  "--no-color", "--no-ext-diff", "--no-commit-id", "--no-renames", "--relative",
+                  "--unified=0", commit, "--", *sorted(paths))
+    headers, sep, patch = raw.partition(b"\0\0")
+    if not sep:
+        return [], {}
+    fields = headers.split(b"\0")
+    entries = []
+    for header, name in zip(fields[::2], fields[1::2]):
+        parts = header.lstrip(b":").split()
+        if len(parts) != 2 * (parents + 1) + 1:
+            raise WikiError("Invalid combined diff header")
+        entries.append((name.decode("utf-8", "surrogateescape"),
+                        [x.decode("ascii") for x in parts[:parents + 1]],
+                        [x.decode("ascii") for x in parts[parents + 1:2 * (parents + 1)]]))
+    sections = re.split(rb"(?m)^diff --(?:cc|combined) ", patch)[1:]
+    patches = {}
+    for section in sections:
+        name, _, body = section.partition(b"\n")
+        if name.startswith(b'"') and name.endswith(b'"'):
+            # Git C-quotes control bytes and may octal-escape non-ASCII names.
+            encoded = bytearray()
+            i = 1
+            escapes = {ord("n"): 10, ord("t"): 9, ord("r"): 13, ord("b"): 8,
+                       ord("f"): 12, ord("v"): 11, ord("a"): 7, ord('"'): 34, ord("\\"): 92}
+            while i < len(name) - 1:
+                if name[i] != 92:
+                    encoded.append(name[i])
+                    i += 1
+                elif i + 3 < len(name) and all(48 <= c <= 55 for c in name[i + 1:i + 4]):
+                    encoded.append(int(name[i + 1:i + 4], 8))
+                    i += 4
+                elif i + 1 < len(name) - 1 and name[i + 1] in escapes:
+                    encoded.append(escapes[name[i + 1]])
+                    i += 2
+                else:
+                    raise WikiError("Invalid combined diff path")
+            path = encoded.decode("utf-8", "surrogateescape")
+        else:
+            path = name.decode("utf-8", "surrogateescape")
+        patches[path] = body
+    result = []
+    objects = {}
+    for path, modes, oids in entries:
+        section = patches.get(path, b"")
+        objects[path] = (modes, oids)
+        count = 0
+        in_hunk = False
+        for line in section.splitlines():
+            if line.startswith(b"@@@"):
+                in_hunk = True
+            elif in_hunk and len(line) >= parents and line[:parents] in (b"+" * parents, b"-" * parents):
+                count += 1
+        special = any(mode not in REGULAR_FILE_MODES and mode != "000000" for mode in modes)
+        binary = b"Binary files " in section or b"Binary file " in section
+        if count or special or binary or len(set(modes)) > 1:
+            result.append((path, 0 if special or binary else count))
+    return result, objects
+
+
+def merge_blob_contents(root: Path, objects: dict, paths: set[str]) -> dict[str, bytes]:
+    """Read all regular merge document blobs in a single Git batch."""
+    wanted = sorted({oid for path in paths for mode, oid in zip(*objects[path])
+                     if mode in REGULAR_FILE_MODES and set(oid) != {"0"}})
+    if not wanted:
+        return {}
+    result = subprocess.run(["git", "-C", str(root), "cat-file", "--batch"],
+                            input=("\n".join(wanted) + "\n").encode("ascii"),
+                            capture_output=True, check=False)
+    if result.returncode:
+        raise WikiError("Cannot read merge blobs: " + result.stderr.decode("utf-8", "replace").strip())
+    blobs = {}
+    offset = 0
+    for oid in wanted:
+        end = result.stdout.find(b"\n", offset)
+        header = result.stdout[offset:end].split() if end >= 0 else []
+        if len(header) != 3 or header[0].decode("ascii") != oid or header[1] != b"blob":
+            raise WikiError("Invalid merge batch blob header")
+        size = int(header[2])
+        offset = end + 1
+        if size < 0 or offset + size >= len(result.stdout) or result.stdout[offset + size:offset + size + 1] != b"\n":
+            raise WikiError("Incomplete merge batch blob")
+        blobs[oid] = result.stdout[offset:offset + size]
+        offset += size + 1
+    return blobs
+
+
 def history_debt(wiki: Wiki) -> tuple[dict[str, dict], bool]:
     """Count code changes per watch since its docs last changed or were marked reviewed."""
     root = wiki.snapshot.root
@@ -2095,23 +4659,59 @@ def history_debt(wiki: Wiki) -> tuple[dict[str, dict], bool]:
     status = {w["name"]: {"commits": 0, "lines": 0, "since": None} for w in watches}
     if not has_head(root):
         return status, False
-    output = git_text(root, "log", f"-n{HISTORY_SCAN_LIMIT}", "--relative", "--no-renames", "--numstat",
-                      f"--format=%x1e%H%x1f%(trailers:key={REVIEW_TRAILER},valueonly,separator=%x1d)")
+    adopted = adoption_commits(wiki)
+    # Read commit by commit: once every group has its starting point the rest of the
+    # window is not needed, and producing --numstat for it is the slow part.
+    records = git_records(root, "log", f"-n{HISTORY_SCAN_LIMIT}", "--relative", "--no-renames", "--numstat",
+                          f"--format=%x1e%H%x1f%P%x1f%(trailers:key={REVIEW_TRAILER},valueonly,separator=%x1d)")
     open_names = set(status)
     scanned = 0
-    for record in output.split("\x1e")[1:]:
+    for record in records:
         scanned += 1
         header, _, body = record.partition("\n")
-        commit, _, trailer_text = header.partition("\x1f")
+        commit, _, rest = header.partition("\x1f")
+        parents, _, trailer_text = rest.partition("\x1f")
+        merge = len(parents.split()) > 1
         reviewed, _ = review_marks(trailer_text.split("\x1d"))
         changes = parse_numstat(body.splitlines())
+        objects = {}
+        if merge and commit not in adopted:
+            names = run_git(root, "diff-tree", "--cc", "-r", "--name-only", "-z",
+                            "--no-commit-id", "--no-renames", "--relative", commit)
+            combined = {p.decode("utf-8", "surrogateescape") for p in names.split(b"\0") if p}
+            relevant = {path for path in combined if any(
+                watch["name"] in open_names and
+                (matches(path, watch["code"]) or matches(path, watch["docs"])) for watch in watches)}
+            changes, objects = merge_integration_changes(root, commit, len(parents.split()), relevant)
+        is_adoption = commit in adopted
+        # Only classify docs of still-open groups, and skip the diff entirely on an
+        # adoption commit: adoption changes never reset a group, only its Docs-Reviewed
+        # trailer does. A mechanical or link-only change does not reset either (B2).
+        touched: set[str] = set()
+        if not is_adoption:
+            doc_candidates = {path for path, _ in changes if any(
+                watch["name"] in open_names and matches(path, watch["docs"]) for watch in watches)}
+            if merge:
+                blobs = merge_blob_contents(root, objects, doc_candidates)
+                for path in doc_candidates:
+                    modes, oids = objects[path]
+                    if any(mode not in REGULAR_FILE_MODES and mode != "000000" for mode in modes):
+                        touched.add(path)
+                    elif merge_document_substantial([blobs.get(oid, b"") for oid in oids], False):
+                        touched.add(path)
+            else:
+                touched = substantial_paths_in_commit(root, commit, doc_candidates, status_line_substantial=False)
         for watch in watches:
             name = watch["name"]
             if name not in open_names:
                 continue
-            if name in reviewed or any(matches(path, watch["docs"]) for path, _ in changes):
+            if name in reviewed or any(matches(path, watch["docs"]) for path in touched):
                 status[name]["since"] = commit[:12]
                 open_names.discard(name)
+                continue
+            if is_adoption:
+                # The adoption commit imports existing code; its changes are not drift,
+                # so they are not counted. The scan still continues to earlier commits.
                 continue
             code = [size for path, size in changes if matches(path, watch["code"])]
             if code:
@@ -2119,6 +4719,21 @@ def history_debt(wiki: Wiki) -> tuple[dict[str, dict], bool]:
                 status[name]["lines"] += sum(code)
         if not open_names:
             break
+    records.close()
+    if open_names and not wiki.snapshot.staged:
+        # Documents that exist but were never committed have no history to count from:
+        # the group waits for their first commit instead of owing every scanned change.
+        # The staged view reads only the index: documents in the commit reset the group
+        # there, and documents left out of it are not visible.
+        listing = run_git(root, "ls-tree", "-r", "--name-only", "-z", "HEAD")
+        committed = {p.decode("utf-8", "surrogateescape") for p in listing.split(b"\0") if p}
+        present = wiki.snapshot.files()
+        for watch in watches:
+            name = watch["name"]
+            if (name in open_names and not any(matches(path, watch["docs"]) for path in committed)
+                    and any(matches(path, watch["docs"]) for path in present)):
+                status[name] = {"commits": 0, "lines": 0, "since": UNCOMMITTED_DOCS}
+                open_names.discard(name)
     return status, bool(open_names) and scanned >= HISTORY_SCAN_LIMIT
 
 
@@ -2142,12 +4757,57 @@ def review_due_findings(wiki: Wiki, today=None) -> list[Finding]:
 
 
 def days_since_commit(wiki: Wiki, path: str) -> int | None:
-    """Whole days since the last commit touching path; None when no commit has touched it yet."""
-    last = git_text(wiki.snapshot.root, "log", "-1", "--format=%ct", "--", path).strip()
-    if not last:
-        return None
+    """Whole days since the last substantial commit touching path (B3).
+
+    Walks at most STALE_SCAN_LIMIT commits back from HEAD. Adoption commits and
+    commits whose only change to path is mechanical (link target, mechanical
+    frontmatter field) are skipped, so an adoption import or a bulk frontmatter
+    rewrite does not reset a plan's staleness. Unlike watch debt, a 状态 line
+    change counts as substantial here: reconfirming a status updates the plan.
+
+    Returns None when no commit has touched path. If every commit within the
+    window is mechanical or an adoption commit, the oldest one in the window is
+    used: a plan buried under that many mechanical commits is at least that old,
+    and reporting it stale is safer than hiding it.
+    """
     import time
-    return (int(time.time()) - int(last)) // 86400
+    root = wiki.snapshot.root
+    if not has_head(root):
+        return None
+    adopted = adoption_commits(wiki)
+    # Read commit by commit and stop at the first substantial change. A plan usually has
+    # fewer commits than the window, so waiting for the full answer walks all of history.
+    records = git_records(root, "log", f"-n{STALE_SCAN_LIMIT}", "--format=%x1e%H%x1f%ct%x1f%P",
+                          "--", path)
+    oldest_ct: int | None = None
+    for record in records:
+        if not record.strip():
+            continue
+        commit, ct, parents = record.strip("\r\n ").split("\x1f", 2)
+        oldest_ct = int(ct)
+        if commit in adopted:
+            continue
+        is_merge = len(parents.split()) > 1
+        if is_merge:
+            changes, objects = merge_integration_changes(root, commit, len(parents.split()), {path})
+            if path in {name for name, _ in changes}:
+                modes, oids = objects[path]
+                blobs = merge_blob_contents(root, objects, {path})
+                changed = (any(mode not in REGULAR_FILE_MODES and mode != "000000" for mode in modes) or
+                           merge_document_substantial([blobs.get(oid, b"") for oid in oids], True))
+            else:
+                changed = False
+        else:
+            changed = path in substantial_paths_in_commit(root, commit, {path}, status_line_substantial=True)
+        if changed:
+            records.close()
+            return (int(time.time()) - int(ct)) // 86400
+    return (int(time.time()) - oldest_ct) // 86400 if oldest_ct is not None else None
+
+
+def stale_days_for_path(wiki: Wiki, path: str) -> int | None:
+    cache = getattr(wiki, "_stale_days_cache", {})
+    return cache[path] if path in cache else days_since_commit(wiki, path)
 
 
 def inbox_findings(wiki: Wiki, staged_paths: list[str]) -> list[Finding]:
@@ -2155,8 +4815,7 @@ def inbox_findings(wiki: Wiki, staged_paths: list[str]) -> list[Finding]:
     findings: list[Finding] = []
     stale_days = wiki.remind["plan_stale_days"]
     for path in wiki.documents():
-        if (wiki.role(path) == "archive" or not matches(path, wiki.remind["inbox"])
-                or PurePosixPath(path).name.lower() == "readme.md"):
+        if wiki.role(path) == "archive" or wiki.status_type(path) != "inbox":
             continue
         raw, kind = wiki.status(path)
         if kind is None:
@@ -2169,7 +4828,7 @@ def inbox_findings(wiki: Wiki, staged_paths: list[str]) -> list[Finding]:
                                     f"where it went, then archive it: preview with python3 scripts/wiki/wiki.py archive {path} --root ., "
                                     "then rerun with --apply --expect <plan_sha256>."))
         elif kind == "open" and path not in staged_paths:
-            days = days_since_commit(wiki, path)
+            days = stale_days_for_path(wiki, path)
             if days is not None and days >= stale_days:
                 findings.append(Finding("inbox-stale", "warning", path,
                                         f"[agent] Inbox item is still '{raw}' after {days} days without a commit (limit {stale_days}). "
@@ -2206,38 +4865,128 @@ def plan_findings(wiki: Wiki, staged_paths: list[str]) -> list[Finding]:
     """Plans that look abandoned, or finished but never archived."""
     findings: list[Finding] = []
     stale_days = wiki.remind["plan_stale_days"]
+    idle_days = wiki.remind["plan_idle_days"]
     for path in wiki.documents():
         if wiki.role(path) == "archive" or not wiki.is_plan(path):
             continue
         raw, kind = wiki.status(path)
+        if raw is None and wiki.is_legacy(path):
+            continue
         if raw is None:
             findings.append(Finding("plan-no-status", "warning", path, "[agent] Plan has no status line below its title, so its progress cannot be tracked. Add e.g. '状态：执行中。'"))
             continue
-        if kind == "finished":
+        if kind in {"finished", "superseded"}:
             findings.append(Finding("plan-finished-not-archived", "warning", path,
                                     f"[agent] Plan status is '{raw}' but it is still under dev/. Write remaining stable knowledge back to docs/ "
                                     f"and archive it: preview with python3 scripts/wiki/wiki.py archive {path} --root ., then rerun with --apply --expect <plan_sha256>."))
         elif kind == "active" and path not in staged_paths:
-            days = days_since_commit(wiki, path)
+            days = stale_days_for_path(wiki, path)
             if days is not None and days >= stale_days:
                 findings.append(Finding("plan-stale", "warning", path,
                                         f"[agent] Plan is '{raw}' but no commit has touched it for {days} days (limit {stale_days}). "
                                         "Update its progress, mark it blocked with the reason, or finish and archive it."))
+        elif kind in {"draft", "blocked"} and path not in staged_paths:
+            days = stale_days_for_path(wiki, path)
+            if days is not None and days >= idle_days:
+                findings.append(Finding("plan-idle", "warning", path,
+                                        f"[agent] Plan has stayed '{raw}' for {days} days without a real change (limit {idle_days}). "
+                                        "Decide whether to start it, cancel it, or write down what it is still waiting for."))
     return findings
+
+
+def proposal_findings(wiki: Wiki, staged_paths: list[str]) -> list[Finding]:
+    """Proposals left without status, idle as drafts, or ended without archiving."""
+    findings: list[Finding] = []
+    idle_days = wiki.remind["plan_idle_days"]
+    for path in wiki.documents():
+        if wiki.role(path) == "archive" or wiki.status_type(path) != "proposal":
+            continue
+        raw, kind = wiki.status(path)
+        if raw is None:
+            findings.append(Finding("proposal-no-status", "warning", path,
+                                    "[agent] Proposal has no status line below its title. Add e.g. '状态：草案。' or an end status before archiving."))
+            continue
+        if kind in {"finished", "superseded", "retired"}:
+            findings.append(Finding("proposal-ended-not-archived", "warning", path,
+                                    f"[agent] Proposal status is '{raw}' but it is still under dev/. Confirm its destination or reason is recorded "
+                                    f"and archive it: preview with python3 scripts/wiki/wiki.py archive {path} --root ., then rerun with --apply --expect <plan_sha256>."))
+        elif kind == "draft" and path not in staged_paths:
+            days = stale_days_for_path(wiki, path)
+            if days is not None and days >= idle_days:
+                findings.append(Finding("proposal-idle", "warning", path,
+                                        f"[agent] Proposal has stayed '{raw}' for {days} days without a real change (limit {idle_days}). "
+                                        "Decide whether to adopt it into a plan/docs or record the reason and archive it."))
+    return findings
+
+
+def legacy_lifecycle(wiki: Wiki, findings: list[Finding]) -> list[Finding]:
+    """Fold per-file lifecycle reminders on legacy plans, proposals and inbox items into one summary.
+
+    Hundreds of old plans would otherwise repeat on every commit, and projects then relabel
+    finished work to silence them. The summary keeps the count visible without the noise.
+    """
+    folded = {
+        "plan-finished-not-archived", "plan-stale", "plan-idle",
+        "proposal-ended-not-archived", "proposal-idle", "proposal-no-status",
+        "inbox-finished-not-archived", "inbox-stale", "inbox-no-status",
+    }
+    kept: list[Finding] = []
+    counts: dict[str, int] = {}
+    for finding in findings:
+        if finding.rule in folded and wiki.is_legacy(finding.path):
+            counts[finding.rule] = counts.get(finding.rule, 0) + 1
+        else:
+            kept.append(finding)
+    if counts:
+        parts = ", ".join(f"{rule} {number}" for rule, number in sorted(counts.items()))
+        kept.append(Finding("legacy-lifecycle", "warning", wiki.config_path,
+                            f"Files that existed at adopted_at {wiki.legacy()[0][:12]} still need lifecycle work ({parts}). "
+                            "They are not listed one by one; run python3 scripts/wiki/wiki.py remind --root . --all to list them, "
+                            "then archive finished work or update the status a few at a time.", key=parts))
+    return kept
 
 
 def over(value: dict, limit: dict) -> bool:
     return bool(limit) and any(value[key] >= number for key, number in limit.items())
 
 
-def remind_report(wiki: Wiki, message_file: str | None = None) -> dict:
+def hooks_not_installed_findings(wiki: Wiki) -> list[Finding]:
+    """Warn once per ProjectWiki hook that is not effective in a Git work tree.
+
+    Only runs outside --staged (a staged check runs from inside a hook). When the active
+    hooks directory cannot be read as plain ProjectWiki hooks (not a Git work tree, or
+    another manager's directory the tool cannot classify), hook_status returns a string
+    and this gives nothing, to avoid false alarms. Reuses doctor's hook_status.
+    """
+    if wiki.snapshot.staged:
+        return []
+    hooks = hook_status(wiki)
+    if not isinstance(hooks, dict):
+        return []
+    findings: list[Finding] = []
+    for name, state in hooks.items():
+        if state == "installed":
+            continue
+        effect = ("merge commits that Git creates without conflicts are not checked" if name == "pre-merge-commit"
+                  else "commit-time checks and reminders do not run")
+        findings.append(Finding("hooks-not-installed", "warning", name,
+                                f"[user] Git {name} hook: {state}; {effect}. "
+                                f"Either run 'git config core.hooksPath scripts/wiki/hooks', or add "
+                                f"'python3 scripts/wiki/wiki.py {HOOK_MARKERS[name]} --root .' "
+                                f"(pass --message-file \"$1\" for commit-msg) to the existing {name} hook, as in "
+                                f"scripts/wiki/README.md. Agents must not change git config themselves, so confirm this with the user."))
+    return findings
+
+
+def remind_report(wiki: Wiki, message_file: str | None = None, list_legacy: bool = False) -> dict:
     if wiki.remind is None:
         return report(wiki, [Finding(
             "remind-not-configured", "warning", wiki.config_path,
-            "No remind section; commit-time documentation reminders are disabled")], "remind")
+            "No remind section; commit-time documentation reminders are disabled")]
+            + hooks_not_installed_findings(wiki), "remind")
     snap = wiki.snapshot
     config = wiki.remind
-    findings: list[Finding] = []
+    findings: list[Finding] = hooks_not_installed_findings(wiki)
     status, truncated = history_debt(wiki)
     staged_changes: list[tuple[str, int]] = []
     reviewed: set[str] = set()
@@ -2248,17 +4997,36 @@ def remind_report(wiki: Wiki, message_file: str | None = None) -> dict:
             for value in incomplete:
                 findings.append(Finding("review-trailer-incomplete", "warning", message_file,
                                         f"[agent] '{REVIEW_TRAILER}: {value}' has no reason and does not reset the count. Write '{REVIEW_TRAILER}: <name> <reason>'."))
+            known = {watch["name"] for watch in config["watch"]}
+            unknown = sorted(name for name in reviewed if name not in known)
+            if unknown:
+                reviewed -= set(unknown)
+                listed = ", ".join(sorted(known)) if known else "none"
+                findings.append(Finding("review-trailer-unknown-group", "warning", message_file,
+                                        f"[agent] '{REVIEW_TRAILER}' names {', '.join(unknown)}, which match no remind.watch group; "
+                                        f"these names reset no count. Configured groups: {listed}.",
+                                        key=",".join(unknown)))
     staged_paths = [path for path, _ in staged_changes]
+    # A staged doc change resets a group only when it is substantial (B2): link-only,
+    # mechanical-frontmatter or 状态-line edits do not count as updating the docs.
+    staged_doc_candidates = {path for path in staged_paths
+                             if any(matches(path, watch["docs"]) for watch in config["watch"])}
+    staged_doc_substantial = staged_substantial_paths(snap, staged_doc_candidates, status_line_substantial=False) if snap.staged else set()
     for watch in config["watch"]:
         name = watch["name"]
         item = status[name]
+        if item["since"] == UNCOMMITTED_DOCS:
+            findings.append(Finding(
+                "docs-uncommitted", "warning", name,
+                f"[info] The documents of watch '{name}' exist but have never been committed, so no code change is "
+                "counted against them yet. Commit them to start the count."))
         code = [size for path, size in staged_changes if matches(path, watch["code"])]
-        docs_touched = any(matches(path, watch["docs"]) for path in staged_paths)
+        docs_touched = any(matches(path, watch["docs"]) for path in staged_doc_substantial)
         if snap.staged and code and not docs_touched and name not in reviewed:
             findings.append(Finding("docs-not-updated", "warning", name,
-                                    f"[agent] Code under {', '.join(watch['code'])} changed but {', '.join(watch['docs'])} did not. "
-                                    f"If behavior, interfaces or rules changed, update those documents in this commit. "
-                                    f"Otherwise add the trailer '{REVIEW_TRAILER}: {name} <reason>'."))
+                                    f"[info] Code under {', '.join(watch['code'])} changed but {', '.join(watch['docs'])} did not. "
+                                    "If these changes make an existing document inaccurate, update that document in this commit. "
+                                    "Below the cumulative review threshold, this notice does not require a review trailer."))
         if snap.staged and (docs_touched or name in reviewed):
             item.update(commits=0, lines=0, since="this commit")
         elif snap.staged and code:
@@ -2275,7 +5043,8 @@ def remind_report(wiki: Wiki, message_file: str | None = None) -> dict:
         elif due:
             findings.append(Finding("docs-review-due", "warning", name,
                                     f"[agent] {counted} reached the reminder threshold {config['threshold']}. "
-                                    f"Check that the documents for {name} still match the code."))
+                                    f"Check that the documents for {name} still match the code; update them or add "
+                                    f"'{REVIEW_TRAILER}: {name} <reason>' after reviewing them."))
     if snap.staged:
         current = [p for p in wiki.documents() if wiki.role(p) != "archive"]
         for path in staged_paths:
@@ -2283,13 +5052,13 @@ def remind_report(wiki: Wiki, message_file: str | None = None) -> dict:
                 findings.append(Finding("ask-user", "warning", path,
                                         "[user] This file states requirements, principles or decisions. Unless the user asked for this change, "
                                         "confirm it with the user before committing; otherwise report it in your summary."))
-            if matches(path, config["decisions"]):
+            if wiki.is_decision(path):
                 linking = []
                 for source in current:
                     if source == path or source in staged_paths:
                         continue
                     for link in markdown_links(snap.text(source), source):
-                        target, _, problem = resolve_link(source, link.target)
+                        target, _, problem = resolve_wiki_link(source, link)
                         if not problem and target == path:
                             linking.append(source)
                             break
@@ -2306,16 +5075,49 @@ def remind_report(wiki: Wiki, message_file: str | None = None) -> dict:
                                             + " as checker, owner or signer. Agents must not write human: for themselves. Confirm that the "
                                             "named person did this, or change the entry to agent:<name>; report it in your summary.",
                                             key=",".join(names)))
-    findings.extend(plan_findings(wiki, staged_paths))
-    findings.extend(inbox_findings(wiki, staged_paths))
+    # Preserve each path's own Git history and 30-commit limit; bound parallel reads.
+    from concurrent.futures import ThreadPoolExecutor
+    paths = []
+    for path in wiki.documents():
+        if wiki.role(path) == "archive" or path in staged_paths:
+            continue
+        document_type = wiki.status_type(path)
+        if document_type not in {"plan", "proposal", "inbox"}:
+            continue
+        _, kind = wiki.status(path)
+        if ((document_type == "plan" and kind in {"active", "draft", "blocked"}) or
+                (document_type == "proposal" and kind == "draft") or
+                (document_type == "inbox" and kind == "open")):
+            paths.append(path)
+    # Populate the shared immutable adoption set before workers access it.
+    if paths:
+        adoption_commits(wiki)
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        wiki._stale_days_cache = dict(zip(paths, executor.map(lambda p: days_since_commit(wiki, p), paths)))
+    lifecycle = plan_findings(wiki, staged_paths) + proposal_findings(wiki, staged_paths) + inbox_findings(wiki, staged_paths)
+    findings.extend(lifecycle if list_legacy else legacy_lifecycle(wiki, lifecycle))
     findings.extend(review_due_findings(wiki))
+    if not snap.staged:
+        for path in wiki.documents():
+            if wiki.role(path) == "archive":
+                continue
+            try:
+                text = snap.text(path)
+            except WikiError:
+                continue
+            budget = wiki.page_map.get(path, {}).get("max_chars")
+            findings.extend(size_findings(wiki, path, text, budget, blocking=False))
+        findings.extend(agents_stack_findings(wiki))
     active_plans = []
     for path in wiki.documents():
         if wiki.role(path) == "archive" or not wiki.is_plan(path):
             continue
         raw, kind = wiki.status(path)
         if kind in {"active", "blocked"}:
-            active_plans.append({"path": path, "status": raw, "owner": status_owner(snap.text(path))})
+            entry = {"path": path, "status": raw, "owner": status_owner(snap.text(path))}
+            if kind == "blocked":
+                entry["reason"] = status_reason(snap.text(path))
+            active_plans.append(entry)
     return report(wiki, findings, "remind", watch_status=[{"name": n, **v} for n, v in status.items()], active_plans=active_plans,
                   history_scan_limit_reached=truncated,
                   limitations=["counts come from Git history and the captured index only", "does not judge whether document content matches code",
@@ -2367,12 +5169,12 @@ def doctor_report(wiki: Wiki) -> dict:
 OKF_STATUS = {"current": "stable", "draft": "draft", "superseded": "deprecated", "retired": "deprecated"}
 # 对应需求 and 范围 are reader conventions, not parsed lines, but they make poor descriptions too.
 SKIP_FOR_DESCRIPTION = re.compile(
-    rf"^(?:{kw('status')}|{kw('verified')}|{kw('review_by')}|{kw('covers_requirements')}|对应需求|范围|Scope)\s*[:：]", re.I)
+    rf"^(?:{kw('status')}|{kw('verified')}|{kw('review_by')}|{kw('covers_requirements')}|{kw('basis')}|对应需求|范围|Scope)\s*[:：]", re.I)
 
 
 def okf_type(wiki: Wiki, path: str) -> str:
     parts = PurePosixPath(path).parts
-    if wiki.requirements and matches(path, wiki.requirements["files"]):
+    if wiki.is_requirement_file(path):
         return "Requirements"
     if wiki.is_decision(path):
         return "Decision"
@@ -2393,7 +5195,7 @@ def okf_description(text: str) -> str | None:
         stripped = line.strip()
         if not stripped or stripped.startswith(("#", "|", "-", "*", ">", "<")) or re.match(r"^\d+\.", stripped):
             continue
-        if SKIP_FOR_DESCRIPTION.match(stripped):
+        if SKIP_FOR_DESCRIPTION.match(stripped) or BASIS_LINE.match(stripped):
             continue
         plain = re.sub(r"!?\[([^\]]*)\]\([^)]*\)", r"\1", stripped).replace("`", "")
         return plain if len(plain) <= 200 else plain[:199] + "…"
@@ -2512,7 +5314,8 @@ def verify_report(wiki: Wiki, names: list[str]) -> dict:
         tail = printed[:count] if command["summary_from"] == "start" else printed[-count:]
         shown = " ".join([f"{k}={shlex.quote(v)}" for k, v in sorted(command["env"].items())] + [shlex.join(command["run"])])
         results.append({"name": command["name"], "command": shown, "cwd": command["cwd"], "exit_code": code,
-                        "problem": problem, "seconds": seconds, "summary": tail, "summary_from": command["summary_from"]})
+                        "problem": problem, "seconds": seconds, "summary": tail, "summary_from": command["summary_from"],
+                        **({"kind": command["kind"]} if command.get("kind") else {})})
         if code != 0:
             findings.append(Finding("verify-command-failed", "error", wiki.config_path,
                                     f"{command['name']}: {problem or f'exit code {code}'}", key=command["name"]))
@@ -2544,23 +5347,38 @@ def verify_report(wiki: Wiki, names: list[str]) -> dict:
         lines.append("- 文件 sha256 前缀（运行前）：" + "；".join(f"{code_span(p)} {code_span(before[p][:12])}" for p in files) + "。")
     if changed:
         lines.append("- 运行期间发生变化的文件：" + "、".join(code_span(p) for p in changed) + "。")
+    code_tests_registered = any(command.get("kind") == "test" for command in selected)
+    if not code_tests_registered:
+        lines.append("- 未登记代码测试：本记录只证明所登记的检查命令，不证明代码。")
     return report(wiki, findings, "verify", markdown="\n".join(lines) + "\n", commands=results, skipped=skipped,
-                  files={p: before[p] for p in files}, git_head=head, uncommitted_files=dirty)
+                  files={p: before[p] for p in files}, git_head=head, uncommitted_files=dirty,
+                  code_tests_registered=code_tests_registered)
 
 
 def parser() -> argparse.ArgumentParser:
     result = argparse.ArgumentParser(description=__doc__)
     result.add_argument("--version", action="version", version=VERSION)
     commands = result.add_subparsers(dest="command", required=True)
-    for name in ("check", "check-new", "archive", "index", "doctor", "remind", "baseline", "export-okf", "verify"):
+    for name in ("check", "check-new", "archive", "move", "index", "map", "doctor", "remind", "baseline", "export-okf", "verify"):
         command = commands.add_parser(name)
         command.add_argument("--root", type=Path, default=Path.cwd())
         command.add_argument("--config", default=DEFAULT_CONFIG)
         command.add_argument("--json", action="store_true", help="Print structured report (index always emits JSON)")
-        if name in {"check", "remind"}:
+        if name == "check":
+            command.add_argument("--require-repos", action="store_true",
+                                 help="Report incomplete when a registered repository or a linked submodule cannot be read")
+        if name in {"check", "remind", "map"}:
             command.add_argument("--staged", action="store_true", help="Read all inputs from captured Git index blobs")
+        if name == "map":
+            query = command.add_mutually_exclusive_group()
+            query.add_argument("--id", help="Look up an exact capability ID")
+            query.add_argument("--search", action="append", default=[],
+                               help="Match any supplied literal substring, ignoring case (repeatable)")
+            query.add_argument("--file", help="Find all capabilities declaring this project-relative path or a parent directory")
         if name == "remind":
             command.add_argument("--message-file", help="Pending commit message, as passed to a commit-msg hook")
+            command.add_argument("--all", action="store_true",
+                                 help="Expand all grouped warnings, watches, active plans, and legacy lifecycle reminders")
         if name == "export-okf":
             command.add_argument("--out", type=Path, required=True, help="Empty or missing directory outside the project root")
         if name in {"check-new", "archive"}:
@@ -2569,6 +5387,11 @@ def parser() -> argparse.ArgumentParser:
             command.add_argument("--apply", action="store_true", help="Perform the previewed move and link rewrites")
             command.add_argument("--expect", help="plan_sha256 from the preview; required with --apply")
             command.add_argument("--summary", help="With --apply: one-line description appended to the history index table")
+        if name == "move":
+            command.add_argument("source")
+            command.add_argument("destination")
+            command.add_argument("--apply", action="store_true", help="Perform the previewed move and link rewrites")
+            command.add_argument("--expect", help="plan_sha256 from the preview; required with --apply")
         if name == "index":
             mode = command.add_mutually_exclusive_group()
             mode.add_argument("--check", action="store_true", help="Compare stdout index with configured generated_index")
@@ -2580,12 +5403,25 @@ def parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = parser().parse_args(argv)
+    snapshot = None
     try:
-        wiki = Wiki(Snapshot(args.root, getattr(args, "staged", False)), args.config)
+        snapshot = Snapshot(args.root, getattr(args, "staged", False))
+        config_path = relative_path(args.config)
+        if snapshot.staged and args.command in {"check", "remind"} \
+                and config_path not in snapshot.entries and config_path not in snapshot.head_entries:
+            result = config_not_committed_report(snapshot, args.command, config_path)
+            output_report(result, args.json)
+            return 0
+        wiki = Wiki(snapshot, args.config)
+        wiki.require_repos = getattr(args, "require_repos", False)
         if args.command == "check":
             findings, accepted = apply_baseline(wiki, check(wiki))
             result = report(wiki, findings, "check", documents_checked=len(wiki.documents()),
                             baseline=wiki.baseline_path, baseline_accepted=accepted)
+            if wiki.requirements_coverage:
+                result["coverage"]["requirements"] = wiki.requirements_coverage
+        elif args.command == "map":
+            result = capability_report(wiki, args)
         elif args.command == "baseline":
             if not wiki.baseline_path:
                 raise WikiError("baseline requires a baseline path in configuration")
@@ -2603,6 +5439,15 @@ def main(argv: list[str] | None = None) -> int:
                 if args.expect or args.summary:
                     raise WikiError("--expect and --summary are used only with --apply")
                 result = archive_report(wiki, args.path)
+        elif args.command == "move":
+            if args.apply:
+                if not args.expect:
+                    raise WikiError("--apply requires --expect <plan_sha256> from the preview")
+                result = move_apply(wiki, args.source, args.destination, args.expect)
+            else:
+                if args.expect:
+                    raise WikiError("--expect is used only with --apply")
+                result = move_report(wiki, args.source, args.destination)
         elif args.command == "verify":
             result = verify_report(wiki, args.names)
             if not args.json:
@@ -2617,7 +5462,7 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "remind":
             if args.message_file and not args.staged:
                 raise WikiError("--message-file requires --staged")
-            result = remind_report(wiki, args.message_file)
+            result = remind_report(wiki, args.message_file, list_legacy=args.all)
         else:
             encoded = json.dumps(index_data(wiki), ensure_ascii=False, indent=2, sort_keys=True) + "\n"
             if args.check:
@@ -2643,7 +5488,7 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 print(encoded, end="")
             return 0
-        output_report(result, args.json)
+        output_report(result, args.json, show_all=getattr(args, "all", False))
         return 1 if result["errors"] else 0
     except (WikiError, OSError, ValueError) as exc:
         result = {"command": args.command, "result": "incomplete", "tool_version": VERSION,
@@ -2651,6 +5496,9 @@ def main(argv: list[str] | None = None) -> int:
                   "findings": [asdict(Finding("input-unavailable", "error", args.config, str(exc)))]}
         output_report(result, args.json)
         return 2
+    finally:
+        if snapshot is not None:
+            snapshot.close()
 
 
 if __name__ == "__main__":

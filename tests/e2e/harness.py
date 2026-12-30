@@ -249,6 +249,9 @@ class App(object):
         self.env.update({
             'SHELL': '/bin/bash',
             'PYTHONPATH': REPO,
+            # Python gettext prefers LANGUAGE over LC_ALL. Keep the
+            # previous-session separator in the suite's expected locale.
+            'LANGUAGE': 'C',
             'LANG': 'C.UTF-8',
             'LC_ALL': 'C.UTF-8',
         })
@@ -397,6 +400,10 @@ class App(object):
         out = run(['xprop', '-id', str(wid), '_NET_WM_WINDOW_TYPE'])
         if 'DIALOG' in out:
             return 'dialog'
+        # A tooltip over the titlebar has the same WM_CLASS as the app,
+        # but the window manager cannot activate it.
+        if 'TOOLTIP' in out or 'POPUP_MENU' in out:
+            return 'popup'
         return 'normal'
 
     def main_windows(self):

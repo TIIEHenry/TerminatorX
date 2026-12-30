@@ -535,11 +535,12 @@ def strip_replay_separators(text):
     return newline.join(kept)
 
 
-def atomic_write_txt(path, data, mode=0o600):
+def atomic_write_txt(path, data, mode=0o600, publish=None):
     """Write data via mkstemp + full write + fsync + replace.
 
     Short writes (ENOSPC, EINTR) are looped/raised so a truncated temp file
-    can never replace a good cache.  data may be str (UTF-8) or bytes.
+    can never replace a good cache. The optional publish callback receives
+    the temp and destination paths. It returns whether it replaced the file.
     """
     if isinstance(data, str):
         data = data.encode('utf-8')
@@ -576,8 +577,12 @@ def atomic_write_txt(path, data, mode=0o600):
     else:
         os.close(fd)
         fd = None
-        os.replace(tmp, path)
+        if publish is None:
+            os.replace(tmp, path)
+        elif not publish(tmp, path):
+            return False
         tmp = None
+        return True
     finally:
         if fd is not None:
             try:

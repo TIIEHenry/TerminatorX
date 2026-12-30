@@ -66,6 +66,8 @@ The five new features below are **on by default**. Each one can be turned off in
 
 **Fixes**
 
+- **Memory use in long sessions.** Closed panes, tabs, windows, menus and Preferences release their widgets and listeners. Desktop settings changes refresh the terminals once. Scrollback saves coalesce while the writer is busy, and disabled plugins stop their watches and release log files.
+- **Tab state.** Closing or rotating a split keeps the tab lock and custom name. Find follows the pane when a tab moves to another window. Restoring scaled zoom with a left tab list reattaches the list and lets the pane close normally.
 - **Automatic splits.** Split Auto leaves the pane intact and shows a brief message if either half would have fewer than 30 columns or 8 rows at the current font size. You can still split horizontally or vertically.
 - **Scaled zoom.** Ctrl+Shift+Z now gives fullscreen programs the grid size at the enlarged font. The right edge and bottom status bar stay visible without resizing the window again.
 - **Scrollback.** Entering a fullscreen program no longer replaces saved shell output with the program's screen during the scrollbar detection delay or when Bash job control is off.

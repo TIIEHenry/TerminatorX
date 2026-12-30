@@ -347,9 +347,11 @@ class Config(object):
     """Class to provide a slightly richer config API above ConfigBase"""
     base = None
     profile = None
-    system_mono_font = None
-    system_prop_font = None
-    system_focus = None
+    # GNOME settings are desktop-wide. All profiles share these two
+    # subscriptions and read the current values from the same Gio.Settings.
+    gsettings_interface = None
+    gsettings_wm = None
+    _gsettings_connected = False
     inhibited = None
     
     def __init__(self, profile='default'):
@@ -459,83 +461,49 @@ class Config(object):
         return([name for name in self.base.layouts.keys()
                 if name not in ('__last_session__', '__internal_json_layout__')])
 
-    def connect_gsetting_callbacks(self):
-        """Get system settings and create callbacks for changes"""
-        dbg("GSetting connects for system changes")
-        # Have to preserve these to self, or callbacks don't happen.
-        # Gio.Settings.new() aborts the process (g_error) if the schema is
-        # not installed, so only connect to schemas that exist.
+    @classmethod
+    def connect_gsetting_callbacks(cls):
+        """Listen once per desktop setting, regardless of the number of panes."""
+        if cls._gsettings_connected:
+            return
         source = Gio.SettingsSchemaSource.get_default()
-        def _has_schema(schema_id):
-            return source is not None and source.lookup(schema_id, True) is not None
-        if _has_schema('org.gnome.desktop.interface'):
-            self.gsettings_interface=Gio.Settings.new('org.gnome.desktop.interface')
-            self.gsettings_interface.connect("changed::font-name", self.on_gsettings_change_event)
-            self.gsettings_interface.connect("changed::monospace-font-name", self.on_gsettings_change_event)
-        else:
-            dbg('gsettings schema org.gnome.desktop.interface missing; skipping')
-        if _has_schema('org.gnome.desktop.wm.preferences'):
-            self.gsettings_wm=Gio.Settings.new('org.gnome.desktop.wm.preferences')
-            self.gsettings_wm.connect("changed::focus-mode", self.on_gsettings_change_event)
-        else:
-            dbg('gsettings schema org.gnome.desktop.wm.preferences missing; skipping')
+
+        def listen(schema, keys):
+            # Gio.Settings.new() aborts the process if the schema is missing.
+            if source is None or source.lookup(schema, True) is None:
+                dbg('gsettings schema %s missing; skipping' % schema)
+                return None
+            settings = Gio.Settings.new(schema)
+            for key in keys:
+                settings.connect('changed::' + key, cls.on_gsettings_change_event)
+            return settings
+
+        cls.gsettings_interface = listen('org.gnome.desktop.interface',
+                                         ('font-name', 'monospace-font-name'))
+        cls.gsettings_wm = listen('org.gnome.desktop.wm.preferences', ('focus-mode',))
+        cls._gsettings_connected = True
 
     def get_system_prop_font(self):
         """Look up the system font"""
-        if self.system_prop_font is not None:
-            return(self.system_prop_font)
-        elif 'org.gnome.desktop.interface' not in Gio.Settings.list_schemas():
-            return
-        else:
-            gsettings=Gio.Settings.new('org.gnome.desktop.interface')
-            value = gsettings.get_value('font-name')
-            if value:
-                self.system_prop_font = value.get_string()
-            else:
-                self.system_prop_font = "Sans 10"
-            return(self.system_prop_font)
+        if self.gsettings_interface is not None:
+            return self.gsettings_interface.get_string('font-name') or 'Sans 10'
 
     def get_system_mono_font(self):
         """Look up the system font"""
-        if self.system_mono_font is not None:
-            return self.system_mono_font
-
         if os.uname().sysname == 'Darwin':
-            self.system_mono_font = "Menlo 11"
-            return self.system_mono_font
-        elif 'org.gnome.desktop.interface' not in Gio.Settings.list_schemas():
-            return None
-        else:
-            gsettings=Gio.Settings.new('org.gnome.desktop.interface')
-            value = gsettings.get_value('monospace-font-name')
-            if value:
-                self.system_mono_font = value.get_string()
-            else:
-                self.system_mono_font = "Mono 10"
-            return self.system_mono_font
+            return "Menlo 11"
+        if self.gsettings_interface is not None:
+            return self.gsettings_interface.get_string('monospace-font-name') or 'Mono 10'
 
     def get_system_focus(self):
         """Look up the system focus setting"""
-        if self.system_focus is not None:
-            return(self.system_focus)
-        elif 'org.gnome.desktop.wm.preferences' not in Gio.Settings.list_schemas():
-            return
-        else:
-            gsettings=Gio.Settings.new('org.gnome.desktop.wm.preferences')
-            value = gsettings.get_value('focus-mode')
-            if value:
-                self.system_focus = value.get_string()
-            return(self.system_focus)
+        if self.gsettings_wm is not None:
+            return self.gsettings_wm.get_string('focus-mode')
 
-    def on_gsettings_change_event(self, settings, key):
-        """Handle a gsetting change event"""
-        dbg('GSetting change event received. Invalidating caches')
-        self.system_focus = None
-        self.system_font = None
-        self.system_mono_font = None
-        # Need to trigger a reconfigure to change active terminals immediately
-        if "Terminator" not in globals():
-            from .terminator import Terminator
+    @staticmethod
+    def on_gsettings_change_event(settings, key):
+        """Apply a desktop change to every active terminal once."""
+        from .terminator import Terminator
         Terminator().reconfigure()
 
     def save(self):

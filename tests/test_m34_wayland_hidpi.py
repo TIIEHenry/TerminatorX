@@ -189,25 +189,27 @@ def test_remember_position_only_on_x11(app, monkeypatch):
 
 # ---- hide / iconify without a global hotkey ----------------------------------
 
-def test_hidefunc_iconifies_without_global_hotkey(monkeypatch, app):
+def test_hide_iconifies_on_wayland(monkeypatch, app):
     from terminatorlib.window import Window
     from terminatorlib.config import Config
     monkeypatch.setattr(Window, 'can_set_position', lambda self: False)
     assert Config()['keybindings']['hide_window']
     w = app(1)
-    assert w.hidefunc == w.iconify
+    calls = []
+    monkeypatch.setattr(w, 'iconify', lambda: calls.append('iconify'))
+    w.on_hide_window()
+    assert calls == ['iconify']
     assert not w.hidebound
 
 
 def test_toggle_brings_back_window_iconified_by_us(app, monkeypatch):
+    _wayland(monkeypatch)
     w = app(1)
     calls = []
     monkeypatch.setattr(w, 'iconify', lambda: calls.append('iconify'))
     monkeypatch.setattr(w, 'deiconify', lambda: calls.append('deiconify'))
     monkeypatch.setattr(w, 'present', lambda: calls.append('present'))
     monkeypatch.setattr(w, 'is_active', lambda: False)
-    w.hidefunc = w.iconify
-    _wayland(monkeypatch)
     w.on_hide_window()
     assert calls == ['iconify'] and w._iconified_by_hide
     w.on_hide_window()              # GDK never reports ICONIFIED on Wayland
@@ -220,11 +222,10 @@ def test_toggle_brings_back_window_iconified_by_us(app, monkeypatch):
 
 
 def test_hide_on_lose_focus_iconify_sets_flag(app, monkeypatch):
+    _wayland(monkeypatch)
     w = app(1)
     calls = []
     monkeypatch.setattr(w, 'iconify', lambda: calls.append('iconify'))
-    w.hidefunc = w.iconify
-    _wayland(monkeypatch)
     monkeypatch.setitem(w.config.base.global_config, 'hide_on_lose_focus',
                         True)
     w.preventHide = False
